@@ -94,6 +94,59 @@ test('warm PrismxSession runs spatial -> placeOn -> framing -> renderStill clean
     });
     assert.equal(ptRes.engine_used, 'path_trace');
     assert.ok(fs.statSync(ptPng).size > 1000);
+
+    // M2 modeling, rigid-body settle, physical camera, and Layer-4 timeline inspection
+    const m2 = new Scene({ width: 160, height: 90 });
+    m2.setCamera({
+      position: [0.0, 1.5, 6.0],
+      target: [0.0, 0.5, 0.0],
+      focalLengthMm: 35.0,
+      fStop: 2.0,
+      focusTargetId: 'machined',
+      shutterAngleDeg: 180.0,
+    });
+    m2.setTimeline({ fps: 24.0, durationS: 1.0 });
+    m2.addDirectionalLight({ direction: [-0.4, -1.0, -0.3], intensity: 4.0 });
+    m2.addPlane('floor', { width: 20.0, depth: 20.0, isStaticSupport: true });
+    m2.addCsg(
+      'machined',
+      'difference',
+      { type: 'bevel_box', size: [1.0, 0.8, 1.0], bevel_radius: 0.06, bevel_segments: 2 },
+      { type: 'cylinder', radius_top: 0.25, radius_bottom: 0.25, height: 1.2, segments: 16 },
+      { position: [0.0, 1.2, 0.0] },
+    );
+    const settled = await m2.settle({ durationS: 2.0, apply: true, session });
+    assert.ok(settled.settled_all);
+    const spAfter = await m2.inspectSpatial({ session });
+    assert.equal(spAfter.collisions.length, 0);
+
+    m2.addBox('mover', { size: [0.8, 0.8, 0.8], position: [-2.0, 0.4, 0.0] });
+    m2.animateObjectPosition('mover', [
+      { timeS: 0.0, value: [-2.0, 0.4, 0.0] },
+      { timeS: 0.5, value: [0.0, 0.4, 0.0] },
+      { timeS: 1.0, value: [2.0, 0.4, 1.5] },
+    ]);
+    const tlBad = await m2.inspectTimeline({ startFrame: 0, endFrame: 24, session });
+    assert.ok(tlBad.intervals.some((iv) => iv.code === 'COLLISION_INTERVAL'));
+
+    m2.animations = [];
+    m2.animateObjectPosition('mover', [
+      { timeS: 0.0, value: [1.4, 0.4, 0.0], easing: 'ease_in_out' },
+      { timeS: 1.0, value: [2.2, 0.4, 0.0], easing: 'ease_in_out' },
+    ]);
+    const tlGood = await m2.inspectTimeline({ startFrame: 0, endFrame: 24, session });
+    assert.equal(tlGood.intervals.length, 0);
+
+    const mbPng = path.join(tmpDir, 'm2_motion_blur.png');
+    await m2.renderStill(mbPng, {
+      engine: 'path_trace',
+      backend: 'auto',
+      samples: 4,
+      timeS: 0.5,
+      motionBlurSubframes: 2,
+      session,
+    });
+    assert.ok(fs.statSync(mbPng).size > 1000);
   } finally {
     await session.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

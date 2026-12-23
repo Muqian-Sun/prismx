@@ -11,6 +11,9 @@ from .types import (
     AlignAnchor,
     AlignAxis,
     AssetInspectReport,
+    BakePhysicsReport,
+    CsgOp,
+    EasingName,
     FramingReport,
     HostProbeReport,
     LightingReport,
@@ -19,7 +22,10 @@ from .types import (
     RenderBackend,
     RenderEngine,
     RenderStillResult,
+    RigidBodyType,
+    SettleReport,
     SpatialReport,
+    TimelineReport,
     ToneMapper,
     UpAxis,
     ValidateResult,
@@ -71,6 +77,8 @@ class Scene:
         self.materials: dict[str, dict[str, Any]] = {}
         self.objects: list[dict[str, Any]] = []
         self.constraints: list[dict[str, Any]] = []
+        self.timeline: dict[str, Any] = {"fps": 24.0, "duration_s": 0.0}
+        self.animations: list[dict[str, Any]] = []
 
     def set_camera(
         self,
@@ -81,6 +89,12 @@ class Scene:
         fov_y_deg: float = 45.0,
         near: float = 0.05,
         far: float = 500.0,
+        focal_length_mm: float | None = None,
+        sensor_height_mm: float = 24.0,
+        f_stop: float | None = None,
+        focus_distance_m: float | None = None,
+        focus_target_id: str | None = None,
+        shutter_angle_deg: float = 0.0,
     ) -> Scene:
         self.camera = {
             "position": [float(v) for v in position],
@@ -89,6 +103,12 @@ class Scene:
             "fov_y_deg": float(fov_y_deg),
             "near": float(near),
             "far": float(far),
+            "focal_length_mm": float(focal_length_mm) if focal_length_mm is not None else None,
+            "sensor_height_mm": float(sensor_height_mm),
+            "f_stop": float(f_stop) if f_stop is not None else None,
+            "focus_distance_m": float(focus_distance_m) if focus_distance_m is not None else None,
+            "focus_target_id": focus_target_id,
+            "shutter_angle_deg": float(shutter_angle_deg),
         }
         return self
 
@@ -362,6 +382,12 @@ class Scene:
         forward_axis: Sequence[float] = (0.0, 0.0, 1.0),
         visible: bool = True,
         is_static_support: bool = False,
+        instances: Sequence[dict[str, Any]] | None = None,
+        array_pattern: dict[str, Any] | None = None,
+        rigid_body: dict[str, Any] | None = None,
+        animation_clip: str | None = None,
+        animation_time_s: float | None = None,
+        morph_weights: Sequence[float] | None = None,
     ) -> Scene:
         self.objects.append(
             {
@@ -376,9 +402,210 @@ class Scene:
                 "forward_axis": [float(v) for v in forward_axis],
                 "visible": bool(visible),
                 "is_static_support": bool(is_static_support),
+                "instances": list(instances) if instances else [],
+                "array_pattern": dict(array_pattern) if array_pattern is not None else None,
+                "rigid_body": dict(rigid_body) if rigid_body is not None else None,
+                "animation_clip": animation_clip,
+                "animation_time_s": float(animation_time_s) if animation_time_s is not None else None,
+                "morph_weights": [float(v) for v in morph_weights] if morph_weights else [],
             }
         )
         return self
+
+    def set_rigid_body(
+        self,
+        object_id: str,
+        *,
+        body_type: RigidBodyType = "dynamic",
+        mass: float = 1.0,
+        restitution: float = 0.15,
+        friction: float = 0.6,
+        linear_damping: float = 0.0,
+        angular_damping: float = 0.0,
+        initial_linear_velocity: Sequence[float] = (0.0, 0.0, 0.0),
+        initial_angular_velocity: Sequence[float] = (0.0, 0.0, 0.0),
+    ) -> Scene:
+        for obj in self.objects:
+            if obj["id"] == object_id:
+                obj["rigid_body"] = {
+                    "body_type": body_type,
+                    "mass": float(mass),
+                    "restitution": float(restitution),
+                    "friction": float(friction),
+                    "linear_damping": float(linear_damping),
+                    "angular_damping": float(angular_damping),
+                    "initial_linear_velocity": [float(v) for v in initial_linear_velocity],
+                    "initial_angular_velocity": [float(v) for v in initial_angular_velocity],
+                }
+                return self
+        raise ValueError(f"unknown object '{object_id}'")
+
+    def set_array_pattern(self, object_id: str, pattern: dict[str, Any]) -> Scene:
+        for obj in self.objects:
+            if obj["id"] == object_id:
+                obj["array_pattern"] = dict(pattern)
+                return self
+        raise ValueError(f"unknown object '{object_id}'")
+
+    def add_extrude(
+        self,
+        object_id: str,
+        profile: Sequence[Sequence[float]],
+        *,
+        holes: Sequence[Sequence[Sequence[float]]] = (),
+        depth: float = 0.2,
+        bevel_size: float = 0.0,
+        bevel_segments: int = 2,
+        **kwargs: Any,
+    ) -> Scene:
+        return self._add_object(
+            object_id,
+            {
+                "type": "extrude",
+                "profile": [[float(p[0]), float(p[1])] for p in profile],
+                "holes": [[[float(p[0]), float(p[1])] for p in h] for h in holes],
+                "depth": float(depth),
+                "bevel_size": float(bevel_size),
+                "bevel_segments": int(bevel_segments),
+            },
+            **kwargs,
+        )
+
+    def add_lathe(
+        self,
+        object_id: str,
+        profile: Sequence[Sequence[float]],
+        *,
+        segments: int = 32,
+        phi_start_deg: float = 0.0,
+        phi_length_deg: float = 360.0,
+        **kwargs: Any,
+    ) -> Scene:
+        return self._add_object(
+            object_id,
+            {
+                "type": "lathe",
+                "profile": [[float(p[0]), float(p[1])] for p in profile],
+                "segments": int(segments),
+                "phi_start_deg": float(phi_start_deg),
+                "phi_length_deg": float(phi_length_deg),
+            },
+            **kwargs,
+        )
+
+    def add_sweep(
+        self,
+        object_id: str,
+        profile: Sequence[Sequence[float]],
+        path: Sequence[Sequence[float]],
+        *,
+        closed_path: bool = False,
+        scale_end: float = 1.0,
+        twist_deg: float = 0.0,
+        **kwargs: Any,
+    ) -> Scene:
+        return self._add_object(
+            object_id,
+            {
+                "type": "sweep",
+                "profile": [[float(p[0]), float(p[1])] for p in profile],
+                "path": [[float(p[0]), float(p[1]), float(p[2])] for p in path],
+                "closed_path": bool(closed_path),
+                "scale_end": float(scale_end),
+                "twist_deg": float(twist_deg),
+            },
+            **kwargs,
+        )
+
+    def add_bevel_box(
+        self,
+        object_id: str,
+        *,
+        size: Sequence[float] = (1.0, 1.0, 1.0),
+        bevel_radius: float = 0.05,
+        bevel_segments: int = 2,
+        **kwargs: Any,
+    ) -> Scene:
+        return self._add_object(
+            object_id,
+            {
+                "type": "bevel_box",
+                "size": [float(v) for v in size],
+                "bevel_radius": float(bevel_radius),
+                "bevel_segments": int(bevel_segments),
+            },
+            **kwargs,
+        )
+
+    def add_text3d(
+        self,
+        object_id: str,
+        text: str,
+        *,
+        font_path: str | Path | None = None,
+        font_family: str | None = None,
+        size_m: float = 1.0,
+        depth: float = 0.2,
+        bevel_size: float = 0.0,
+        curve_steps: int = 8,
+        letter_spacing: float = 0.0,
+        **kwargs: Any,
+    ) -> Scene:
+        return self._add_object(
+            object_id,
+            {
+                "type": "text_3d",
+                "text": str(text),
+                "font_path": str(Path(font_path)) if font_path else None,
+                "font_family": font_family,
+                "size_m": float(size_m),
+                "depth": float(depth),
+                "bevel_size": float(bevel_size),
+                "curve_steps": int(curve_steps),
+                "letter_spacing": float(letter_spacing),
+            },
+            **kwargs,
+        )
+
+    def add_csg(
+        self,
+        object_id: str,
+        op: CsgOp,
+        left_geometry: dict[str, Any],
+        right_geometry: dict[str, Any],
+        *,
+        left_position: Sequence[float] = (0.0, 0.0, 0.0),
+        left_rotation_deg: Sequence[float] = (0.0, 0.0, 0.0),
+        left_scale: Sequence[float] = (1.0, 1.0, 1.0),
+        right_position: Sequence[float] = (0.0, 0.0, 0.0),
+        right_rotation_deg: Sequence[float] = (0.0, 0.0, 0.0),
+        right_scale: Sequence[float] = (1.0, 1.0, 1.0),
+        **kwargs: Any,
+    ) -> Scene:
+        return self._add_object(
+            object_id,
+            {
+                "type": "csg",
+                "op": op,
+                "left": {
+                    "geometry": left_geometry,
+                    "transform": {
+                        "position": [float(v) for v in left_position],
+                        "rotation_deg": [float(v) for v in left_rotation_deg],
+                        "scale": [float(v) for v in left_scale],
+                    },
+                },
+                "right": {
+                    "geometry": right_geometry,
+                    "transform": {
+                        "position": [float(v) for v in right_position],
+                        "rotation_deg": [float(v) for v in right_rotation_deg],
+                        "scale": [float(v) for v in right_scale],
+                    },
+                },
+            },
+            **kwargs,
+        )
 
     def add_box(
         self,
@@ -559,6 +786,9 @@ class Scene:
         rotation_deg: Sequence[float] = (0.0, 0.0, 0.0),
         scale: Sequence[float] = (1.0, 1.0, 1.0),
         forward_axis: Sequence[float] = (0.0, 0.0, 1.0),
+        animation_clip: str | None = None,
+        animation_time_s: float | None = None,
+        morph_weights: Sequence[float] | None = None,
         visible: bool = True,
         is_static_support: bool = False,
     ) -> Scene:
@@ -570,6 +800,9 @@ class Scene:
             rotation_deg=rotation_deg,
             scale=scale,
             forward_axis=forward_axis,
+            animation_clip=animation_clip,
+            animation_time_s=animation_time_s,
+            morph_weights=morph_weights,
             visible=visible,
             is_static_support=is_static_support,
         )
@@ -655,6 +888,196 @@ class Scene:
         )
         return self
 
+    def set_timeline(self, *, fps: float = 24.0, duration_s: float = 0.0) -> Scene:
+        self.timeline = {"fps": float(fps), "duration_s": float(duration_s)}
+        return self
+
+    @staticmethod
+    def _normalize_easing(easing: EasingName | dict[str, Any]) -> dict[str, Any]:
+        if isinstance(easing, dict):
+            return dict(easing)
+        return {"type": str(easing)}
+
+    @classmethod
+    def _normalize_keyframes(
+        cls,
+        keyframes: Sequence[Any],
+        convert_val: Any,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for kf in keyframes:
+            if isinstance(kf, dict):
+                out.append(
+                    {
+                        "time_s": float(kf["time_s"]),
+                        "value": convert_val(kf["value"]),
+                        "easing": cls._normalize_easing(kf.get("easing", "linear")),
+                    }
+                )
+            elif len(kf) == 2:
+                out.append(
+                    {
+                        "time_s": float(kf[0]),
+                        "value": convert_val(kf[1]),
+                        "easing": {"type": "linear"},
+                    }
+                )
+            else:
+                out.append(
+                    {
+                        "time_s": float(kf[0]),
+                        "value": convert_val(kf[1]),
+                        "easing": cls._normalize_easing(kf[2]),
+                    }
+                )
+        return out
+
+    def animate_object_position(self, object_id: str, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "object_position",
+                "object_id": object_id,
+                "keyframes": self._normalize_keyframes(keyframes, lambda v: [float(x) for x in v]),
+            }
+        )
+        return self
+
+    def animate_object_rotation(self, object_id: str, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "object_rotation_deg",
+                "object_id": object_id,
+                "keyframes": self._normalize_keyframes(keyframes, lambda v: [float(x) for x in v]),
+            }
+        )
+        return self
+
+    def animate_object_scale(self, object_id: str, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "object_scale",
+                "object_id": object_id,
+                "keyframes": self._normalize_keyframes(keyframes, lambda v: [float(x) for x in v]),
+            }
+        )
+        return self
+
+    def animate_morph_weight(self, object_id: str, target_index: int, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "object_morph_weight",
+                "object_id": object_id,
+                "target_index": int(target_index),
+                "keyframes": self._normalize_keyframes(keyframes, float),
+            }
+        )
+        return self
+
+    def animate_material_color(self, material_id: str, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "material_base_color",
+                "material_id": material_id,
+                "keyframes": self._normalize_keyframes(keyframes, lambda v: [float(x) for x in v]),
+            }
+        )
+        return self
+
+    def animate_material_roughness(self, material_id: str, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "material_roughness",
+                "material_id": material_id,
+                "keyframes": self._normalize_keyframes(keyframes, float),
+            }
+        )
+        return self
+
+    def animate_light_intensity(self, light_index: int, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "light_intensity",
+                "light_index": int(light_index),
+                "keyframes": self._normalize_keyframes(keyframes, float),
+            }
+        )
+        return self
+
+    def animate_camera_position(self, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "camera_position",
+                "keyframes": self._normalize_keyframes(keyframes, lambda v: [float(x) for x in v]),
+            }
+        )
+        return self
+
+    def animate_camera_target(self, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "camera_target",
+                "keyframes": self._normalize_keyframes(keyframes, lambda v: [float(x) for x in v]),
+            }
+        )
+        return self
+
+    def animate_camera_focal_length(self, keyframes: Sequence[Any]) -> Scene:
+        self.animations.append(
+            {
+                "type": "camera_focal_length",
+                "keyframes": self._normalize_keyframes(keyframes, float),
+            }
+        )
+        return self
+
+    def animate_camera_orbit(
+        self,
+        *,
+        target: Sequence[float] = (0.0, 0.5, 0.0),
+        radius: float = 4.0,
+        elevation_deg: float = 20.0,
+        start_azimuth_deg: float = 0.0,
+        end_azimuth_deg: float = 360.0,
+        start_time_s: float = 0.0,
+        end_time_s: float = 2.0,
+        easing: EasingName | dict[str, Any] = "linear",
+    ) -> Scene:
+        self.animations.append(
+            {
+                "type": "camera_orbit",
+                "target": [float(v) for v in target],
+                "radius": float(radius),
+                "elevation_deg": float(elevation_deg),
+                "start_azimuth_deg": float(start_azimuth_deg),
+                "end_azimuth_deg": float(end_azimuth_deg),
+                "start_time_s": float(start_time_s),
+                "end_time_s": float(end_time_s),
+                "easing": self._normalize_easing(easing),
+            }
+        )
+        return self
+
+    def animate_camera_spline(
+        self,
+        points: Sequence[Sequence[float]],
+        *,
+        start_time_s: float = 0.0,
+        end_time_s: float = 2.0,
+        closed: bool = False,
+        easing: EasingName | dict[str, Any] = "linear",
+    ) -> Scene:
+        self.animations.append(
+            {
+                "type": "camera_spline",
+                "points": [[float(p[0]), float(p[1]), float(p[2])] for p in points],
+                "start_time_s": float(start_time_s),
+                "end_time_s": float(end_time_s),
+                "closed": bool(closed),
+                "easing": self._normalize_easing(easing),
+            }
+        )
+        return self
+
     def to_ir(self) -> dict[str, Any]:
         return {
             "id": self.id,
@@ -666,6 +1089,8 @@ class Scene:
             "materials": self.materials,
             "objects": self.objects,
             "constraints": self.constraints,
+            "timeline": self.timeline,
+            "animations": self.animations,
         }
 
     def validate(self, *, session: PrismxSession | None = None) -> ValidateResult:
@@ -712,6 +1137,85 @@ class Scene:
             session=session,
         )
 
+    def settle(
+        self,
+        *,
+        duration_s: float = 2.5,
+        substeps_per_sec: int = 120,
+        gravity: Sequence[float] = (0.0, -9.81, 0.0),
+        apply: bool = True,
+        session: PrismxSession | None = None,
+    ) -> SettleReport:
+        report: SettleReport = _invoke_engine(  # type: ignore[assignment]
+            {
+                "op": "settle_physics",
+                "scene": self.to_ir(),
+                "duration_s": float(duration_s),
+                "substeps_per_sec": int(substeps_per_sec),
+                "gravity": [float(v) for v in gravity],
+            },
+            session=session,
+        )
+        if apply:
+            poses = {o["id"]: o for o in report["objects"]}
+            for obj in self.objects:
+                if obj["id"] in poses:
+                    obj["transform"]["position"] = list(poses[obj["id"]]["position"])
+                    obj["transform"]["rotation_deg"] = list(poses[obj["id"]]["rotation_deg"])
+        return report
+
+    def bake_physics(
+        self,
+        *,
+        duration_s: float = 2.5,
+        fps: float = 24.0,
+        substeps_per_sec: int = 120,
+        gravity: Sequence[float] = (0.0, -9.81, 0.0),
+        apply: bool = True,
+        session: PrismxSession | None = None,
+    ) -> BakePhysicsReport:
+        report: BakePhysicsReport = _invoke_engine(  # type: ignore[assignment]
+            {
+                "op": "bake_physics",
+                "scene": self.to_ir(),
+                "duration_s": float(duration_s),
+                "fps": float(fps),
+                "substeps_per_sec": int(substeps_per_sec),
+                "gravity": [float(v) for v in gravity],
+            },
+            session=session,
+        )
+        if apply:
+            self.animations.extend(report["tracks"])
+            self.timeline["fps"] = float(fps)
+            self.timeline["duration_s"] = max(float(self.timeline.get("duration_s", 0.0)), float(duration_s))
+        return report
+
+    def inspect_timeline(
+        self,
+        *,
+        start_frame: int = 0,
+        end_frame: int | None = None,
+        fps: float | None = None,
+        frame_step: int = 1,
+        ray_grid_width: int = 128,
+        ray_grid_height: int = 72,
+        session: PrismxSession | None = None,
+    ) -> TimelineReport:
+        return _invoke_engine(  # type: ignore[return-value]
+            {
+                "op": "inspect_timeline",
+                "scene": self.to_ir(),
+                "start_frame": int(start_frame),
+                "end_frame": int(end_frame) if end_frame is not None else None,
+                "fps": float(fps) if fps is not None else None,
+                "frame_step": int(frame_step),
+                "ray_grid_width": int(ray_grid_width),
+                "ray_grid_height": int(ray_grid_height),
+            },
+            session=session,
+        )
+
     def render_still(
         self,
         output_path: str | Path,
@@ -725,6 +1229,9 @@ class Scene:
         tone_mapper: ToneMapper = "agx",
         denoise: bool = False,
         denoise_iterations: int = 3,
+        time_s: float | None = None,
+        frame: int | None = None,
+        motion_blur_subframes: int = 1,
         output_format: OutputFormat | None = None,
         session: PrismxSession | None = None,
     ) -> RenderStillResult:
@@ -750,6 +1257,9 @@ class Scene:
                     "tone_mapper": tone_mapper,
                     "denoise": bool(denoise),
                     "denoise_iterations": int(denoise_iterations),
+                    "time_s": float(time_s) if time_s is not None else None,
+                    "frame": int(frame) if frame is not None else None,
+                    "motion_blur_subframes": int(motion_blur_subframes),
                     "format": fmt,
                     "output_path": str(out),
                 },
