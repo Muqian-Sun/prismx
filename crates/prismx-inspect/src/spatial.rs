@@ -289,25 +289,19 @@ mod tests {
                 width: 10.0,
                 depth: 10.0,
             },
-            material: None,
-            transform: TransformSpec::default(),
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
             is_static_support: true,
+            ..Default::default()
         });
         scene.objects.push(SceneObject {
             id: "cube".into(),
             geometry: GeometrySpec::Box {
                 size: [1.0, 1.0, 1.0],
             },
-            material: None,
             transform: TransformSpec {
                 position: [0.0, 0.52, 0.0], // floating 20mm
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
 
         let resolved = resolve_scene_objects(&scene, None).unwrap();

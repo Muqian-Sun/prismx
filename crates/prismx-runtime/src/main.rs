@@ -6,14 +6,14 @@ use prismx_encode::{write_exr, write_png};
 use prismx_geom::{
     build_world_bvh, inspect_asset, resolve_scene_objects, GeomError, SessionAssetCache,
 };
-use prismx_inspect::{analyze_lighting, inspect_framing, inspect_spatial};
+use prismx_inspect::{analyze_lighting, inspect_framing, inspect_spatial, inspect_timeline};
 use prismx_ir::{
     decode_request, validate_scene, Diagnostic, OutputFormat, ProtocolRequest, RuntimeCommand,
     SceneDocument,
 };
-use prismx_physics::{solve_scene_constraints, PhysicsError};
+use prismx_physics::{bake_scene_physics, settle_scene, solve_scene_constraints, PhysicsError};
 use prismx_render::{
-    hdr_to_rgba8, probe_host, render_hdr_frame, render_hdr_frame_with_gbuffer, GpuContext,
+    hdr_to_rgba8, probe_host, render_hdr_frame_with_gbuffer, render_scene_frame, GpuContext,
     HostProbeReport, RenderError,
 };
 use serde::Serialize;
@@ -220,6 +220,7 @@ fn dispatch_request(req: ProtocolRequest, state: &mut SessionState) -> ExitCode 
                 denoise_iterations: 0,
                 format: OutputFormat::Exr,
                 output_path: "inspect_lighting.exr".to_string(),
+                ..Default::default()
             };
             let rendered = match render_hdr_frame_with_gbuffer(
                 &eval_scene,
@@ -253,7 +254,40 @@ fn dispatch_request(req: ProtocolRequest, state: &mut SessionState) -> ExitCode 
             });
             ExitCode::SUCCESS
         }
-        RuntimeCommand::RenderStill { scene, options } => {
+        RuntimeCommand::SettlePhysics {
+            scene,
+            duration_s,
+            substeps_per_sec,
+            gravity,
+        } => {
+            let mut objects = match resolve_and_solve(&scene, Some(&mut state.asset_cache)) {
+                Ok(objs) => objs,
+                Err((code, msg, diags)) => {
+                    emit_error(code, msg, diags);
+                    return ExitCode::from(1);
+                }
+            };
+            match settle_scene(&scene, &mut objects, duration_s, substeps_per_sec, gravity) {
+                Ok(report) => {
+                    emit_json_line(&RuntimeEvent::Result {
+                        ok: true,
+                        data: report,
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    emit_error("PHYSICS_SIM_ERROR", err.to_string(), Vec::new());
+                    ExitCode::from(1)
+                }
+            }
+        }
+        RuntimeCommand::BakePhysics {
+            scene,
+            duration_s,
+            fps,
+            substeps_per_sec,
+            gravity,
+        } => {
             let objects = match resolve_and_solve(&scene, Some(&mut state.asset_cache)) {
                 Ok(objs) => objs,
                 Err((code, msg, diags)) => {
@@ -261,12 +295,74 @@ fn dispatch_request(req: ProtocolRequest, state: &mut SessionState) -> ExitCode 
                     return ExitCode::from(1);
                 }
             };
+            match bake_scene_physics(
+                &scene,
+                &objects,
+                duration_s,
+                fps,
+                substeps_per_sec,
+                gravity,
+            ) {
+                Ok(report) => {
+                    emit_json_line(&RuntimeEvent::Result {
+                        ok: true,
+                        data: report,
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    emit_error("PHYSICS_SIM_ERROR", err.to_string(), Vec::new());
+                    ExitCode::from(1)
+                }
+            }
+        }
+        RuntimeCommand::InspectTimeline {
+            scene,
+            start_frame,
+            end_frame,
+            fps,
+            frame_step,
+            ray_grid_width,
+            ray_grid_height,
+        } => {
+            let diags = validate_scene(&scene, true);
+            if !diags.is_empty() {
+                emit_error("VALIDATION_FAILED", "scene validation failed", diags);
+                return ExitCode::from(1);
+            }
+            match inspect_timeline(
+                &scene,
+                start_frame,
+                end_frame,
+                fps,
+                frame_step,
+                ray_grid_width,
+                ray_grid_height,
+            ) {
+                Ok(report) => {
+                    emit_json_line(&RuntimeEvent::Result {
+                        ok: true,
+                        data: report,
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    emit_error("TIMELINE_INSPECT_FAILED", err, Vec::new());
+                    ExitCode::from(1)
+                }
+            }
+        }
+        RuntimeCommand::RenderStill { scene, options } => {
+            let diags = validate_scene(&scene, true);
+            if !diags.is_empty() {
+                emit_error("VALIDATION_FAILED", "scene validation failed", diags);
+                return ExitCode::from(1);
+            }
             if state.probe_cache.is_none() {
                 state.probe_cache = Some(probe_host());
             }
-            let rendered = match render_hdr_frame(
+            let rendered = match render_scene_frame(
                 &scene,
-                &objects,
                 &options,
                 Some(&mut state.asset_cache),
                 Some(&mut state.gpu_ctx),
@@ -420,11 +516,8 @@ mod tests {
         scene.objects.push(SceneObject {
             id: "floor".into(),
             geometry: GeometrySpec::Plane { width: 10.0, depth: 10.0 },
-            material: None,
-            transform: TransformSpec::default(),
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
             is_static_support: true,
+            ..Default::default()
         });
         scene.objects.push(SceneObject {
             id: "hero".into(),
@@ -434,9 +527,7 @@ mod tests {
                 position: [0.0, 0.5, 0.0],
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
 
         let mut state = SessionState::default();
@@ -461,6 +552,7 @@ mod tests {
                         denoise_iterations: 3,
                         format: OutputFormat::Png,
                         output_path: out_png.to_string_lossy().into_owned(),
+                        ..Default::default()
                     },
                 },
             },
@@ -477,10 +569,7 @@ mod tests {
         scene.camera = CameraSpec {
             position: [0.0, 1.5, 4.0],
             target: [0.0, 0.5, 0.0],
-            up: [0.0, 1.0, 0.0],
-            fov_y_deg: 45.0,
-            near: 0.05,
-            far: 100.0,
+            ..Default::default()
         };
         scene.lights.push(LightSpec::Directional {
             direction: [-0.4, -0.8, -0.4],
@@ -508,9 +597,7 @@ mod tests {
                 position: [0.0, 0.6, 0.0],
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
 
         let mut state = SessionState::default();
@@ -521,7 +608,7 @@ mod tests {
                 sdk_name: "test".into(),
                 sdk_version: "0.1.0".into(),
                 command: RuntimeCommand::InspectLighting {
-                    scene,
+                    scene: scene.clone(),
                     samples: 2,
                     width: 64,
                     height: 36,
@@ -531,5 +618,74 @@ mod tests {
             &mut state,
         );
         assert_eq!(code, ExitCode::SUCCESS);
+
+        // Also test SettlePhysics, BakePhysics, and InspectTimeline dispatch
+        scene.objects.push(SceneObject {
+            id: "floor".into(),
+            geometry: GeometrySpec::Plane {
+                width: 10.0,
+                depth: 10.0,
+            },
+            is_static_support: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            dispatch_request(
+                ProtocolRequest {
+                    magic: "PRMX".into(),
+                    version: 1,
+                    sdk_name: "test".into(),
+                    sdk_version: "0.1.0".into(),
+                    command: RuntimeCommand::SettlePhysics {
+                        scene: scene.clone(),
+                        duration_s: 1.0,
+                        substeps_per_sec: 120,
+                        gravity: [0.0, -9.81, 0.0],
+                    },
+                },
+                &mut state,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            dispatch_request(
+                ProtocolRequest {
+                    magic: "PRMX".into(),
+                    version: 1,
+                    sdk_name: "test".into(),
+                    sdk_version: "0.1.0".into(),
+                    command: RuntimeCommand::BakePhysics {
+                        scene: scene.clone(),
+                        duration_s: 0.5,
+                        fps: 24.0,
+                        substeps_per_sec: 120,
+                        gravity: [0.0, -9.81, 0.0],
+                    },
+                },
+                &mut state,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            dispatch_request(
+                ProtocolRequest {
+                    magic: "PRMX".into(),
+                    version: 1,
+                    sdk_name: "test".into(),
+                    sdk_version: "0.1.0".into(),
+                    command: RuntimeCommand::InspectTimeline {
+                        scene,
+                        start_frame: 0,
+                        end_frame: Some(6),
+                        fps: Some(24.0),
+                        frame_step: 2,
+                        ray_grid_width: 64,
+                        ray_grid_height: 36,
+                    },
+                },
+                &mut state,
+            ),
+            ExitCode::SUCCESS
+        );
     }
 }

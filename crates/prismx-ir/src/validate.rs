@@ -1,7 +1,7 @@
 use crate::protocol::Diagnostic;
 use crate::scene::{
-    EnvironmentSpec, GeometrySpec, LightSpec, ProceduralTextureSpec, SceneDocument,
-    SpatialConstraintSpec,
+    AnimationTrackSpec, ArrayPatternSpec, EnvironmentSpec, GeometrySpec, LightSpec,
+    ProceduralTextureSpec, SceneDocument, SpatialConstraintSpec,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -13,6 +13,250 @@ fn check_vec3_finite(path: &str, v: [f32; 3], out: &mut Vec<Diagnostic>) {
             "NON_FINITE",
             format!("vector {v:?} contains NaN or Inf"),
         ));
+    }
+}
+
+fn validate_geometry_spec(
+    geom: &GeometrySpec,
+    p: &str,
+    check_files: bool,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match geom {
+        GeometrySpec::Box { size } => {
+            if size.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+                diags.push(Diagnostic::new(
+                    format!("{p}.size"),
+                    "INVALID_GEOMETRY",
+                    "box size dimensions must be > 0",
+                ));
+            }
+        }
+        GeometrySpec::Sphere {
+            radius,
+            segments,
+            rings,
+        } => {
+            if !radius.is_finite() || *radius <= 0.0 || *segments < 4 || *rings < 3 {
+                diags.push(Diagnostic::new(
+                    p.to_string(),
+                    "INVALID_GEOMETRY",
+                    "sphere requires radius > 0, segments >= 4, rings >= 3",
+                ));
+            }
+        }
+        GeometrySpec::Cylinder {
+            radius_top,
+            radius_bottom,
+            height,
+            segments,
+        } => {
+            if *radius_top < 0.0
+                || *radius_bottom < 0.0
+                || (*radius_top <= 0.0 && *radius_bottom <= 0.0)
+                || *height <= 0.0
+                || *segments < 4
+            {
+                diags.push(Diagnostic::new(
+                    p.to_string(),
+                    "INVALID_GEOMETRY",
+                    "cylinder requires non-negative radii (at least one > 0), height > 0, segments >= 4",
+                ));
+            }
+        }
+        GeometrySpec::Plane { width, depth } => {
+            if !width.is_finite() || !depth.is_finite() || *width <= 0.0 || *depth <= 0.0 {
+                diags.push(Diagnostic::new(
+                    p.to_string(),
+                    "INVALID_GEOMETRY",
+                    "plane requires width > 0 and depth > 0",
+                ));
+            }
+        }
+        GeometrySpec::Cone {
+            radius,
+            height,
+            segments,
+        } => {
+            if *radius <= 0.0 || *height <= 0.0 || *segments < 4 {
+                diags.push(Diagnostic::new(
+                    p.to_string(),
+                    "INVALID_GEOMETRY",
+                    "cone requires radius > 0, height > 0, segments >= 4",
+                ));
+            }
+        }
+        GeometrySpec::Torus {
+            major_radius,
+            minor_radius,
+            major_segments,
+            minor_segments,
+        } => {
+            if *major_radius <= 0.0
+                || *minor_radius <= 0.0
+                || *major_segments < 6
+                || *minor_segments < 4
+            {
+                diags.push(Diagnostic::new(
+                    p.to_string(),
+                    "INVALID_GEOMETRY",
+                    "torus requires positive radii and segments >= 6/4",
+                ));
+            }
+        }
+        GeometrySpec::Gltf { path, .. } | GeometrySpec::Obj { path, .. } => {
+            if path.trim().is_empty() {
+                diags.push(Diagnostic::new(
+                    format!("{p}.path"),
+                    "EMPTY_PATH",
+                    "asset path cannot be empty",
+                ));
+            } else if check_files && !Path::new(path).is_file() {
+                diags.push(Diagnostic::new(
+                    format!("{p}.path"),
+                    "FILE_NOT_FOUND",
+                    format!("asset file not found: {path}"),
+                ));
+            }
+        }
+        GeometrySpec::Extrude {
+            profile,
+            holes,
+            depth,
+            bevel_size,
+            ..
+        } => {
+            if profile.len() < 3 || profile.iter().any(|xy| !xy[0].is_finite() || !xy[1].is_finite()) {
+                diags.push(Diagnostic::new(
+                    format!("{p}.profile"),
+                    "INVALID_GEOMETRY",
+                    "extrude profile requires >= 3 finite 2D points",
+                ));
+            }
+            for (hi, hole) in holes.iter().enumerate() {
+                if hole.len() < 3 || hole.iter().any(|xy| !xy[0].is_finite() || !xy[1].is_finite()) {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.holes[{hi}]"),
+                        "INVALID_GEOMETRY",
+                        "extrude hole requires >= 3 finite 2D points",
+                    ));
+                }
+            }
+            if !depth.is_finite() || *depth <= 0.0 || !bevel_size.is_finite() || *bevel_size < 0.0 {
+                diags.push(Diagnostic::new(
+                    p.to_string(),
+                    "INVALID_GEOMETRY",
+                    "extrude requires depth > 0 and bevel_size >= 0",
+                ));
+            }
+        }
+        GeometrySpec::Lathe {
+            profile,
+            segments,
+            phi_length_deg,
+            ..
+        } => {
+            if profile.len() < 2 || profile.iter().any(|xy| !xy[0].is_finite() || !xy[1].is_finite() || xy[0] < 0.0) {
+                diags.push(Diagnostic::new(
+                    format!("{p}.profile"),
+                    "INVALID_GEOMETRY",
+                    "lathe profile requires >= 2 finite points with radius x >= 0",
+                ));
+            }
+            if *segments < 3 || !phi_length_deg.is_finite() || *phi_length_deg <= 0.0 || *phi_length_deg > 360.0 {
+                diags.push(Diagnostic::new(
+                    p.to_string(),
+                    "INVALID_GEOMETRY",
+                    "lathe requires segments >= 3 and 0 < phi_length_deg <= 360",
+                ));
+            }
+        }
+        GeometrySpec::Sweep {
+            profile,
+            path,
+            scale_end,
+            ..
+        } => {
+            if profile.len() < 3 || profile.iter().any(|xy| !xy[0].is_finite() || !xy[1].is_finite()) {
+                diags.push(Diagnostic::new(
+                    format!("{p}.profile"),
+                    "INVALID_GEOMETRY",
+                    "sweep profile requires >= 3 finite 2D points",
+                ));
+            }
+            if path.len() < 2 || path.iter().any(|pt| !pt.iter().all(|v| v.is_finite())) {
+                diags.push(Diagnostic::new(
+                    format!("{p}.path"),
+                    "INVALID_GEOMETRY",
+                    "sweep path requires >= 2 finite 3D points",
+                ));
+            }
+            if !scale_end.is_finite() || *scale_end <= 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{p}.scale_end"),
+                    "INVALID_GEOMETRY",
+                    "sweep scale_end must be > 0",
+                ));
+            }
+        }
+        GeometrySpec::BevelBox {
+            size,
+            bevel_radius,
+            ..
+        } => {
+            let min_dim = size.iter().copied().fold(f32::INFINITY, f32::min);
+            if size.iter().any(|&s| !s.is_finite() || s <= 0.0)
+                || !bevel_radius.is_finite()
+                || *bevel_radius < 0.0
+                || *bevel_radius >= 0.5 * min_dim
+            {
+                diags.push(Diagnostic::new(
+                    p.to_string(),
+                    "INVALID_GEOMETRY",
+                    "bevel_box requires positive size and 0 <= bevel_radius < 0.5 * min(size)",
+                ));
+            }
+        }
+        GeometrySpec::Text3D {
+            text,
+            font_path,
+            size_m,
+            depth,
+            bevel_size,
+            ..
+        } => {
+            if text.is_empty() {
+                diags.push(Diagnostic::new(
+                    format!("{p}.text"),
+                    "INVALID_GEOMETRY",
+                    "text_3d text cannot be empty",
+                ));
+            }
+            if !size_m.is_finite() || *size_m <= 0.0 || !depth.is_finite() || *depth <= 0.0 || *bevel_size < 0.0 {
+                diags.push(Diagnostic::new(
+                    p.to_string(),
+                    "INVALID_GEOMETRY",
+                    "text_3d requires size_m > 0, depth > 0, bevel_size >= 0",
+                ));
+            }
+            if check_files {
+                if let Some(fp) = font_path {
+                    if !Path::new(fp).is_file() {
+                        diags.push(Diagnostic::new(
+                            format!("{p}.font_path"),
+                            "FILE_NOT_FOUND",
+                            format!("font file not found: {fp}"),
+                        ));
+                    }
+                }
+            }
+        }
+        GeometrySpec::Csg { left, right, .. } => {
+            validate_geometry_spec(&left.geometry, &format!("{p}.left.geometry"), check_files, diags);
+            validate_geometry_spec(&right.geometry, &format!("{p}.right.geometry"), check_files, diags);
+            check_vec3_finite(&format!("{p}.left.transform.position"), left.transform.position, diags);
+            check_vec3_finite(&format!("{p}.right.transform.position"), right.transform.position, diags);
+        }
     }
 }
 
@@ -82,6 +326,64 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
                 "near ({}) must be > 0 and < far ({})",
                 scene.camera.near, scene.camera.far
             ),
+        ));
+    }
+    if let Some(fl) = scene.camera.focal_length_mm {
+        if !fl.is_finite() || !(1.0..=2000.0).contains(&fl) {
+            diags.push(Diagnostic::new(
+                "camera.focal_length_mm",
+                "INVALID_CAMERA",
+                "focal_length_mm must be in [1, 2000]",
+            ));
+        }
+    }
+    if !scene.camera.sensor_height_mm.is_finite() || scene.camera.sensor_height_mm <= 0.0 {
+        diags.push(Diagnostic::new(
+            "camera.sensor_height_mm",
+            "INVALID_CAMERA",
+            "sensor_height_mm must be > 0",
+        ));
+    }
+    if let Some(fstop) = scene.camera.f_stop {
+        if !fstop.is_finite() || fstop < 0.5 {
+            diags.push(Diagnostic::new(
+                "camera.f_stop",
+                "INVALID_CAMERA",
+                "f_stop must be >= 0.5",
+            ));
+        }
+    }
+    if let Some(fd) = scene.camera.focus_distance_m {
+        if !fd.is_finite() || fd <= 0.0 {
+            diags.push(Diagnostic::new(
+                "camera.focus_distance_m",
+                "INVALID_CAMERA",
+                "focus_distance_m must be > 0",
+            ));
+        }
+    }
+    if !scene.camera.shutter_angle_deg.is_finite()
+        || !(0.0..=360.0).contains(&scene.camera.shutter_angle_deg)
+    {
+        diags.push(Diagnostic::new(
+            "camera.shutter_angle_deg",
+            "INVALID_CAMERA",
+            "shutter_angle_deg must be in [0, 360]",
+        ));
+    }
+
+    if !scene.timeline.fps.is_finite() || scene.timeline.fps <= 0.0 || scene.timeline.fps > 240.0 {
+        diags.push(Diagnostic::new(
+            "timeline.fps",
+            "INVALID_TIMELINE",
+            "timeline.fps must be in (0, 240]",
+        ));
+    }
+    if !scene.timeline.duration_s.is_finite() || scene.timeline.duration_s < 0.0 {
+        diags.push(Diagnostic::new(
+            "timeline.duration_s",
+            "INVALID_TIMELINE",
+            "timeline.duration_s must be >= 0",
         ));
     }
 
@@ -323,100 +625,231 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
             ));
         }
 
-        match &obj.geometry {
-            GeometrySpec::Box { size } => {
-                if size.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+        validate_geometry_spec(&obj.geometry, &format!("{p}.geometry"), check_files, &mut diags);
+
+        if let Some(pat) = &obj.array_pattern {
+            match pat {
+                ArrayPatternSpec::Linear { count, .. } => {
+                    if *count == 0 {
+                        diags.push(Diagnostic::new(
+                            format!("{p}.array_pattern.count"),
+                            "INVALID_ARRAY_PATTERN",
+                            "linear array count must be >= 1",
+                        ));
+                    }
+                }
+                ArrayPatternSpec::Grid {
+                    count_x,
+                    count_y,
+                    count_z,
+                    ..
+                } => {
+                    if *count_x == 0 || *count_y == 0 || *count_z == 0 {
+                        diags.push(Diagnostic::new(
+                            format!("{p}.array_pattern"),
+                            "INVALID_ARRAY_PATTERN",
+                            "grid array counts must all be >= 1",
+                        ));
+                    }
+                }
+                ArrayPatternSpec::Radial { count, radius, .. } => {
+                    if *count == 0 || !radius.is_finite() || *radius < 0.0 {
+                        diags.push(Diagnostic::new(
+                            format!("{p}.array_pattern"),
+                            "INVALID_ARRAY_PATTERN",
+                            "radial array requires count >= 1 and radius >= 0",
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(rb) = &obj.rigid_body {
+            if !rb.mass.is_finite() || rb.mass <= 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{p}.rigid_body.mass"),
+                    "INVALID_RIGID_BODY",
+                    "rigid_body mass must be > 0",
+                ));
+            }
+            if !rb.restitution.is_finite() || !(0.0..=1.0).contains(&rb.restitution) {
+                diags.push(Diagnostic::new(
+                    format!("{p}.rigid_body.restitution"),
+                    "INVALID_RIGID_BODY",
+                    "rigid_body restitution must be in [0, 1]",
+                ));
+            }
+            if !rb.friction.is_finite() || rb.friction < 0.0 {
+                diags.push(Diagnostic::new(
+                    format!("{p}.rigid_body.friction"),
+                    "INVALID_RIGID_BODY",
+                    "rigid_body friction must be >= 0",
+                ));
+            }
+        }
+    }
+
+    if let Some(focus_id) = &scene.camera.focus_target_id {
+        if !seen_ids.contains(focus_id) {
+            diags.push(Diagnostic::new(
+                "camera.focus_target_id",
+                "UNKNOWN_OBJECT",
+                format!("camera focus_target_id '{focus_id}' does not exist"),
+            ));
+        }
+    }
+
+    // Animation tracks validation
+    for (idx, track) in scene.animations.iter().enumerate() {
+        let p = format!("animations[{idx}]");
+        match track {
+            AnimationTrackSpec::ObjectPosition {
+                object_id,
+                keyframes,
+            }
+            | AnimationTrackSpec::ObjectRotationDeg {
+                object_id,
+                keyframes,
+            }
+            | AnimationTrackSpec::ObjectScale {
+                object_id,
+                keyframes,
+            } => {
+                if !seen_ids.contains(object_id) {
                     diags.push(Diagnostic::new(
-                        format!("{p}.geometry.size"),
-                        "INVALID_GEOMETRY",
-                        "box size dimensions must be > 0",
+                        format!("{p}.object_id"),
+                        "UNKNOWN_OBJECT",
+                        format!("unknown object '{object_id}' in animation track"),
+                    ));
+                }
+                if keyframes.is_empty() {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.keyframes"),
+                        "EMPTY_TRACK",
+                        "animation track requires >= 1 keyframe",
                     ));
                 }
             }
-            GeometrySpec::Sphere {
+            AnimationTrackSpec::ObjectMorphWeight {
+                object_id,
+                keyframes,
+                ..
+            } => {
+                if !seen_ids.contains(object_id) {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.object_id"),
+                        "UNKNOWN_OBJECT",
+                        format!("unknown object '{object_id}' in animation track"),
+                    ));
+                }
+                if keyframes.is_empty() {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.keyframes"),
+                        "EMPTY_TRACK",
+                        "morph animation track requires >= 1 keyframe",
+                    ));
+                }
+            }
+            AnimationTrackSpec::MaterialBaseColor {
+                material_id,
+                keyframes,
+            } => {
+                if !scene.materials.contains_key(material_id) {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.material_id"),
+                        "UNKNOWN_MATERIAL",
+                        format!("unknown material '{material_id}' in animation track"),
+                    ));
+                }
+                if keyframes.is_empty() {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.keyframes"),
+                        "EMPTY_TRACK",
+                        "material color track requires >= 1 keyframe",
+                    ));
+                }
+            }
+            AnimationTrackSpec::MaterialRoughness {
+                material_id,
+                keyframes,
+            } => {
+                if !scene.materials.contains_key(material_id) {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.material_id"),
+                        "UNKNOWN_MATERIAL",
+                        format!("unknown material '{material_id}' in animation track"),
+                    ));
+                }
+                if keyframes.is_empty() {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.keyframes"),
+                        "EMPTY_TRACK",
+                        "material roughness track requires >= 1 keyframe",
+                    ));
+                }
+            }
+            AnimationTrackSpec::LightIntensity {
+                light_index,
+                keyframes,
+            } => {
+                if *light_index >= scene.lights.len() {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.light_index"),
+                        "UNKNOWN_LIGHT",
+                        format!("light_index {light_index} out of bounds"),
+                    ));
+                }
+                if keyframes.is_empty() {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.keyframes"),
+                        "EMPTY_TRACK",
+                        "light intensity track requires >= 1 keyframe",
+                    ));
+                }
+            }
+            AnimationTrackSpec::CameraPosition { keyframes }
+            | AnimationTrackSpec::CameraTarget { keyframes } => {
+                if keyframes.is_empty() {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.keyframes"),
+                        "EMPTY_TRACK",
+                        "camera track requires >= 1 keyframe",
+                    ));
+                }
+            }
+            AnimationTrackSpec::CameraFocalLength { keyframes } => {
+                if keyframes.is_empty() {
+                    diags.push(Diagnostic::new(
+                        format!("{p}.keyframes"),
+                        "EMPTY_TRACK",
+                        "camera focal length track requires >= 1 keyframe",
+                    ));
+                }
+            }
+            AnimationTrackSpec::CameraOrbit {
                 radius,
-                segments,
-                rings,
+                start_time_s,
+                end_time_s,
+                ..
             } => {
-                if !radius.is_finite() || *radius <= 0.0 || *segments < 4 || *rings < 3 {
+                if !radius.is_finite() || *radius <= 0.0 || end_time_s <= start_time_s {
                     diags.push(Diagnostic::new(
-                        format!("{p}.geometry"),
-                        "INVALID_GEOMETRY",
-                        "sphere requires radius > 0, segments >= 4, rings >= 3",
+                        p,
+                        "INVALID_CAMERA_TRACK",
+                        "camera orbit requires radius > 0 and end_time_s > start_time_s",
                     ));
                 }
             }
-            GeometrySpec::Cylinder {
-                radius_top,
-                radius_bottom,
-                height,
-                segments,
+            AnimationTrackSpec::CameraSpline {
+                points,
+                start_time_s,
+                end_time_s,
+                ..
             } => {
-                if *radius_top < 0.0
-                    || *radius_bottom < 0.0
-                    || (*radius_top <= 0.0 && *radius_bottom <= 0.0)
-                    || *height <= 0.0
-                    || *segments < 4
-                {
+                if points.len() < 2 || end_time_s <= start_time_s {
                     diags.push(Diagnostic::new(
-                        format!("{p}.geometry"),
-                        "INVALID_GEOMETRY",
-                        "cylinder requires non-negative radii (at least one > 0), height > 0, segments >= 4",
-                    ));
-                }
-            }
-            GeometrySpec::Plane { width, depth } => {
-                if !width.is_finite() || !depth.is_finite() || *width <= 0.0 || *depth <= 0.0 {
-                    diags.push(Diagnostic::new(
-                        format!("{p}.geometry"),
-                        "INVALID_GEOMETRY",
-                        "plane requires width > 0 and depth > 0",
-                    ));
-                }
-            }
-            GeometrySpec::Cone {
-                radius,
-                height,
-                segments,
-            } => {
-                if *radius <= 0.0 || *height <= 0.0 || *segments < 4 {
-                    diags.push(Diagnostic::new(
-                        format!("{p}.geometry"),
-                        "INVALID_GEOMETRY",
-                        "cone requires radius > 0, height > 0, segments >= 4",
-                    ));
-                }
-            }
-            GeometrySpec::Torus {
-                major_radius,
-                minor_radius,
-                major_segments,
-                minor_segments,
-            } => {
-                if *major_radius <= 0.0
-                    || *minor_radius <= 0.0
-                    || *major_segments < 6
-                    || *minor_segments < 4
-                {
-                    diags.push(Diagnostic::new(
-                        format!("{p}.geometry"),
-                        "INVALID_GEOMETRY",
-                        "torus requires positive radii and segments >= 6/4",
-                    ));
-                }
-            }
-            GeometrySpec::Gltf { path, .. } | GeometrySpec::Obj { path, .. } => {
-                if path.trim().is_empty() {
-                    diags.push(Diagnostic::new(
-                        format!("{p}.geometry.path"),
-                        "EMPTY_PATH",
-                        "asset path cannot be empty",
-                    ));
-                } else if check_files && !Path::new(path).is_file() {
-                    diags.push(Diagnostic::new(
-                        format!("{p}.geometry.path"),
-                        "FILE_NOT_FOUND",
-                        format!("asset file not found: {path}"),
+                        p,
+                        "INVALID_CAMERA_TRACK",
+                        "camera spline requires >= 2 points and end_time_s > start_time_s",
                     ));
                 }
             }
@@ -515,14 +948,54 @@ mod tests {
                 size: [1.0, 1.0, 1.0],
             },
             material: Some("missing".into()),
-            transform: Default::default(),
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
         s.objects.push(s.objects[0].clone());
         let d = validate_scene(&s, false);
         assert!(d.iter().any(|x| x.code == "DUPLICATE_OBJECT_ID"));
         assert!(d.iter().any(|x| x.code == "UNKNOWN_MATERIAL"));
+    }
+
+    #[test]
+    fn catches_invalid_m2_camera_csg_and_animation_references() {
+        use crate::scene::{CameraSpec, CsgOp, CsgOperand};
+        let mut s = SceneDocument::default();
+        s.camera = CameraSpec {
+            focal_length_mm: Some(0.2),
+            f_stop: Some(0.1),
+            focus_target_id: Some("ghost".into()),
+            ..Default::default()
+        };
+        s.objects.push(SceneObject {
+            id: "bad_csg".into(),
+            geometry: GeometrySpec::Csg {
+                op: CsgOp::Difference,
+                left: Box::new(CsgOperand {
+                    geometry: GeometrySpec::BevelBox {
+                        size: [1.0, 1.0, 1.0],
+                        bevel_radius: 0.6,
+                        bevel_segments: 2,
+                    },
+                    transform: Default::default(),
+                }),
+                right: Box::new(CsgOperand {
+                    geometry: GeometrySpec::Box {
+                        size: [0.5, 0.5, 0.5],
+                    },
+                    transform: Default::default(),
+                }),
+            },
+            ..Default::default()
+        });
+        s.animations.push(AnimationTrackSpec::ObjectPosition {
+            object_id: "missing_obj".into(),
+            keyframes: vec![],
+        });
+        let d = validate_scene(&s, false);
+        let codes: HashSet<&str> = d.iter().map(|x| x.code.as_str()).collect();
+        assert!(codes.contains("INVALID_CAMERA"), "{d:?}");
+        assert!(codes.contains("UNKNOWN_OBJECT"), "{d:?}");
+        assert!(codes.contains("INVALID_GEOMETRY"), "{d:?}");
+        assert!(codes.contains("EMPTY_TRACK"), "{d:?}");
     }
 }

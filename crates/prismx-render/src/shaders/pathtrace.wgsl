@@ -10,7 +10,7 @@ struct Uniforms {
     env_zenith: vec4<f32>,
     env_horizon: vec4<f32>,
     env_ground: vec4<f32>,        // rgb = ground, w = env_intensity
-    misc_f: vec4<f32>,            // x = env_rot_rad, y = indirect_clamp, z = unused, w = unused
+    misc_f: vec4<f32>,            // x = env_rot_rad, y = indirect_clamp, z = focus_dist, w = lens_radius
     dims: vec4<u32>,              // x = width, y = height, z = batch_spp, w = sample_offset
     counts: vec4<u32>,            // x = tri_count, y = light_count, z = max_bounces, w = seed_lo
     counts2: vec4<u32>,           // x = seed_hi, y = total_spp, z = write_gbuffer (0/1), w = unused
@@ -619,6 +619,24 @@ fn sanitize_contrib(c_in: vec3<f32>, bounce: u32) -> vec3<f32> {
     return c;
 }
 
+fn sample_concentric_disk(u1: f32, u2: f32) -> vec2<f32> {
+    let sx = 2.0 * u1 - 1.0;
+    let sy = 2.0 * u2 - 1.0;
+    if (abs(sx) < 1e-6 && abs(sy) < 1e-6) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    var r: f32;
+    var theta: f32;
+    if (abs(sx) > abs(sy)) {
+        r = sx;
+        theta = (PI * 0.25) * (sy / sx);
+    } else {
+        r = sy;
+        theta = (PI * 0.5) - (PI * 0.25) * (sx / sy);
+    }
+    return vec2<f32>(r * cos(theta), r * sin(theta));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u.dims.x;
@@ -648,6 +666,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             + u.cam_right.xyz * (su * u.cam_right.w * u.cam_up.w)
             + u.cam_up.xyz * (sv * u.cam_right.w)
         );
+        if (u.misc_f.w > 0.0) {
+            let disk = sample_concentric_disk(rng_f32(&rng), rng_f32(&rng));
+            let plane_t = u.misc_f.z / max(dot(rd, u.cam_forward.xyz), 1e-4);
+            let p_focus = ro + rd * plane_t;
+            ro = ro + u.cam_right.xyz * (disk.x * u.misc_f.w) + u.cam_up.xyz * (disk.y * u.misc_f.w);
+            rd = normalize(p_focus - ro);
+        }
 
         var throughput = vec3<f32>(1.0);
         var rad = vec3<f32>(0.0);

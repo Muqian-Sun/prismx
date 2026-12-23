@@ -223,14 +223,12 @@ mod tests {
         SceneObject {
             id: id.into(),
             geometry: GeometrySpec::Box { size },
-            material: None,
             transform: TransformSpec {
                 position: pos,
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
             is_static_support: static_sup,
+            ..Default::default()
         }
     }
 
@@ -321,11 +319,8 @@ mod tests {
                 width: 10.0,
                 depth: 10.0,
             },
-            material: None,
-            transform: TransformSpec::default(),
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
             is_static_support: true,
+            ..Default::default()
         });
         // Base cube height 1.0 centered at y=0.5 -> spans y=[0.0, 1.0]
         scene.objects.push(make_box("base", [1.0, 1.0, 1.0], [0.0, 0.5, 0.0], false));
@@ -387,14 +382,11 @@ mod tests {
                 node: None,
                 up_axis: Default::default(),
             },
-            material: None,
             transform: TransformSpec {
                 position: [0.0, 0.5, 0.0],
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
         scene.objects.push(SceneObject {
             id: "glb_b".into(),
@@ -403,14 +395,11 @@ mod tests {
                 node: None,
                 up_axis: Default::default(),
             },
-            material: None,
             transform: TransformSpec {
                 position: [0.995, 0.5, 0.0], // 5mm X overlap between 1m cubes
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
 
         let resolved = resolve_scene_objects(&scene, None).unwrap();

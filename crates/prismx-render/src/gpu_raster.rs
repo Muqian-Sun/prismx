@@ -506,17 +506,19 @@ impl GpuContext {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
-        // Build per-object GPU buffers and upload geometry
+        // Build per-object GPU buffers and batch instanced groups into single draw calls
         struct MeshBuffers {
             vb: wgpu::Buffer,
             ib: wgpu::Buffer,
             idx_count: u32,
             obj_idx: u32,
+            instance_count: u32,
+            group_id: Option<String>,
             tex_bg_key: Option<usize>,
         }
 
         let mut gpu_objects = Vec::with_capacity(objects.len().max(1));
-        let mut meshes = Vec::new();
+        let mut meshes: Vec<MeshBuffers> = Vec::new();
         let mut tex_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
         let mut tex_ptr_map: HashMap<usize, usize> = HashMap::new();
 
@@ -556,6 +558,16 @@ impl GpuContext {
 
             if !obj.visible || obj.local_mesh.indices.is_empty() {
                 continue;
+            }
+
+            // Hardware GPU instancing: objects in an array/instances group share identical geometry & material
+            if let (Some(gid), Some(last)) = (&obj.instance_group_id, meshes.last_mut()) {
+                if last.group_id.as_deref() == Some(gid.as_str())
+                    && inst_idx == last.obj_idx + last.instance_count
+                {
+                    last.instance_count += 1;
+                    continue;
+                }
             }
 
             let tex_bg_key = if let Some(tex) = &mat.texture {
@@ -640,6 +652,8 @@ impl GpuContext {
                 ib,
                 idx_count: indices.len() as u32,
                 obj_idx: inst_idx,
+                instance_count: 1,
+                group_id: obj.instance_group_id.clone(),
                 tex_bg_key,
             });
         }
@@ -789,7 +803,7 @@ impl GpuContext {
                 for m in &meshes {
                     spass.set_vertex_buffer(0, m.vb.slice(..));
                     spass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                    spass.draw_indexed(0..m.idx_count, 0, m.obj_idx..(m.obj_idx + 1));
+                    spass.draw_indexed(0..m.idx_count, 0, m.obj_idx..(m.obj_idx + m.instance_count));
                 }
             }
         }
@@ -838,7 +852,7 @@ impl GpuContext {
                 pass.set_bind_group(2, bg, &[]);
                 pass.set_vertex_buffer(0, m.vb.slice(..));
                 pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.idx_count, 0, m.obj_idx..(m.obj_idx + 1));
+                pass.draw_indexed(0..m.idx_count, 0, m.obj_idx..(m.obj_idx + m.instance_count));
             }
         }
 
