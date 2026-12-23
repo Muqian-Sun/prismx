@@ -6,14 +6,15 @@ use prismx_encode::{write_exr, write_png};
 use prismx_geom::{
     build_world_bvh, inspect_asset, resolve_scene_objects, GeomError, SessionAssetCache,
 };
-use prismx_inspect::{inspect_framing, inspect_spatial};
+use prismx_inspect::{analyze_lighting, inspect_framing, inspect_spatial};
 use prismx_ir::{
     decode_request, validate_scene, Diagnostic, OutputFormat, ProtocolRequest, RuntimeCommand,
     SceneDocument,
 };
 use prismx_physics::{solve_scene_constraints, PhysicsError};
 use prismx_render::{
-    hdr_to_rgba8, probe_host, render_hdr_frame, GpuContext, HostProbeReport, RenderError,
+    hdr_to_rgba8, probe_host, render_hdr_frame, render_hdr_frame_with_gbuffer, GpuContext,
+    HostProbeReport, RenderError,
 };
 use serde::Serialize;
 
@@ -187,6 +188,71 @@ fn dispatch_request(req: ProtocolRequest, state: &mut SessionState) -> ExitCode 
                 ExitCode::from(1)
             }
         },
+        RuntimeCommand::InspectLighting {
+            scene,
+            samples,
+            width,
+            height,
+            backend,
+        } => {
+            let mut eval_scene = scene.clone();
+            eval_scene.width = width.clamp(16, 1024);
+            eval_scene.height = height.clamp(16, 1024);
+            let objects = match resolve_and_solve(&eval_scene, Some(&mut state.asset_cache)) {
+                Ok(objs) => objs,
+                Err((code, msg, diags)) => {
+                    emit_error(code, msg, diags);
+                    return ExitCode::from(1);
+                }
+            };
+            if state.probe_cache.is_none() {
+                state.probe_cache = Some(probe_host());
+            }
+            let opts = prismx_ir::RenderStillOptions {
+                engine: prismx_ir::RenderEngine::PathTrace,
+                backend,
+                samples: samples.clamp(1, 64),
+                max_bounces: 4,
+                seed: 42,
+                indirect_clamp: 10.0,
+                tone_mapper: prismx_ir::ToneMapper::AgX,
+                denoise: false,
+                denoise_iterations: 0,
+                format: OutputFormat::Exr,
+                output_path: "inspect_lighting.exr".to_string(),
+            };
+            let rendered = match render_hdr_frame_with_gbuffer(
+                &eval_scene,
+                &objects,
+                &opts,
+                Some(&mut state.asset_cache),
+                Some(&mut state.gpu_ctx),
+                state.probe_cache.as_ref(),
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    emit_error(error_code_for_render(&err), err.to_string(), Vec::new());
+                    return ExitCode::from(1);
+                }
+            };
+            let object_ids = rendered.hdr.object_ids.as_deref().unwrap_or(&[]);
+            let report = analyze_lighting(
+                &eval_scene,
+                &objects,
+                rendered.hdr.width,
+                rendered.hdr.height,
+                &rendered.hdr.rgba,
+                object_ids,
+                &rendered.backend_used,
+                opts.samples,
+                rendered.elapsed_ms,
+            );
+            emit_json_line(&RuntimeEvent::Result {
+                ok: true,
+                data: report,
+            });
+            ExitCode::SUCCESS
+        }
         RuntimeCommand::RenderStill { scene, options } => {
             let objects = match resolve_and_solve(&scene, Some(&mut state.asset_cache)) {
                 Ok(objs) => objs,
@@ -391,6 +457,8 @@ mod tests {
                         seed: 1,
                         indirect_clamp: 10.0,
                         tone_mapper: ToneMapper::AgX,
+                        denoise: false,
+                        denoise_iterations: 3,
                         format: OutputFormat::Png,
                         output_path: out_png.to_string_lossy().into_owned(),
                     },
@@ -400,5 +468,68 @@ mod tests {
         );
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(out_png.is_file());
+    }
+
+    #[test]
+    fn runtime_inspect_lighting_executes_pathtrace_and_returns_success() {
+        use prismx_ir::{CameraSpec, LightSpec};
+        let mut scene = SceneDocument::default();
+        scene.camera = CameraSpec {
+            position: [0.0, 1.5, 4.0],
+            target: [0.0, 0.5, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_deg: 45.0,
+            near: 0.05,
+            far: 100.0,
+        };
+        scene.lights.push(LightSpec::Directional {
+            direction: [-0.4, -0.8, -0.4],
+            color: [1.0, 0.96, 0.9],
+            intensity: 4.5,
+        });
+        scene.materials.insert(
+            "hero_mat".into(),
+            MaterialSpec {
+                base_color: [0.85, 0.3, 0.2, 1.0],
+                roughness: 0.35,
+                sheen: 0.3,
+                ..Default::default()
+            },
+        );
+        scene.objects.push(SceneObject {
+            id: "hero".into(),
+            geometry: GeometrySpec::Sphere {
+                radius: 0.6,
+                segments: 16,
+                rings: 8,
+            },
+            material: Some("hero_mat".into()),
+            transform: TransformSpec {
+                position: [0.0, 0.6, 0.0],
+                ..Default::default()
+            },
+            forward_axis: [0.0, 0.0, 1.0],
+            visible: true,
+            is_static_support: false,
+        });
+
+        let mut state = SessionState::default();
+        let code = dispatch_request(
+            ProtocolRequest {
+                magic: "PRMX".into(),
+                version: 1,
+                sdk_name: "test".into(),
+                sdk_version: "0.1.0".into(),
+                command: RuntimeCommand::InspectLighting {
+                    scene,
+                    samples: 2,
+                    width: 64,
+                    height: 36,
+                    backend: RenderBackend::Auto,
+                },
+            },
+            &mut state,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
     }
 }

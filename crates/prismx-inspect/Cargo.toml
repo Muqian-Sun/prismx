@@ -9,6 +9,7 @@ prismx-ir.workspace = true
 prismx-geom.workspace = true
 prismx-physics.workspace = true
 glam.workspace = true
+palette.workspace = true
 rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true
