@@ -25,6 +25,34 @@ fn default_lighting_h() -> u32 {
     90
 }
 
+fn default_settle_duration() -> f32 {
+    2.5
+}
+
+fn default_substeps() -> u32 {
+    120
+}
+
+fn default_bake_fps() -> f32 {
+    24.0
+}
+
+fn default_gravity() -> [f32; 3] {
+    [0.0, -9.81, 0.0]
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+fn default_timeline_grid_w() -> u32 {
+    128
+}
+
+fn default_timeline_grid_h() -> u32 {
+    72
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Diagnostic {
     pub path: String,
@@ -74,6 +102,41 @@ pub enum RuntimeCommand {
         height: u32,
         #[serde(default)]
         backend: RenderBackend,
+    },
+    SettlePhysics {
+        scene: SceneDocument,
+        #[serde(default = "default_settle_duration")]
+        duration_s: f32,
+        #[serde(default = "default_substeps")]
+        substeps_per_sec: u32,
+        #[serde(default = "default_gravity")]
+        gravity: [f32; 3],
+    },
+    BakePhysics {
+        scene: SceneDocument,
+        #[serde(default = "default_settle_duration")]
+        duration_s: f32,
+        #[serde(default = "default_bake_fps")]
+        fps: f32,
+        #[serde(default = "default_substeps")]
+        substeps_per_sec: u32,
+        #[serde(default = "default_gravity")]
+        gravity: [f32; 3],
+    },
+    InspectTimeline {
+        scene: SceneDocument,
+        #[serde(default)]
+        start_frame: u32,
+        #[serde(default)]
+        end_frame: Option<u32>,
+        #[serde(default)]
+        fps: Option<f32>,
+        #[serde(default = "default_one_u32")]
+        frame_step: u32,
+        #[serde(default = "default_timeline_grid_w")]
+        ray_grid_width: u32,
+        #[serde(default = "default_timeline_grid_h")]
+        ray_grid_height: u32,
     },
     RenderStill {
         scene: SceneDocument,

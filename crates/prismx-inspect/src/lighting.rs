@@ -421,11 +421,7 @@ mod tests {
                 segments: 12,
                 rings: 8,
             },
-            material: None,
-            transform: Default::default(),
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
         scene.objects.push(SceneObject {
             id: "floor".to_string(),
@@ -433,11 +429,8 @@ mod tests {
                 width: 6.0,
                 depth: 6.0,
             },
-            material: None,
-            transform: Default::default(),
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
             is_static_support: true,
+            ..Default::default()
         });
         let objects = resolve_scene_objects(&scene, None).unwrap();
         (scene, objects)

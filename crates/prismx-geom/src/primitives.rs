@@ -255,7 +255,22 @@ pub fn build_primitive_mesh(spec: &GeometrySpec) -> Option<TriangleMesh> {
             *major_segments,
             *minor_segments,
         )),
-        GeometrySpec::Gltf { .. } | GeometrySpec::Obj { .. } => None,
+        GeometrySpec::BevelBox {
+            size,
+            bevel_radius,
+            bevel_segments,
+        } => Some(crate::procedural::build_bevel_box(
+            *size,
+            *bevel_radius,
+            *bevel_segments,
+        )),
+        GeometrySpec::Gltf { .. }
+        | GeometrySpec::Obj { .. }
+        | GeometrySpec::Extrude { .. }
+        | GeometrySpec::Lathe { .. }
+        | GeometrySpec::Sweep { .. }
+        | GeometrySpec::Text3D { .. }
+        | GeometrySpec::Csg { .. } => None,
     }
 }
 
@@ -266,8 +281,84 @@ pub fn build_geometry_mesh(
     if let Some(m) = build_primitive_mesh(spec) {
         return Ok((m, None));
     }
-    let asset = load_asset_meshes(spec, cache)?;
-    Ok((asset.mesh.clone(), asset.default_material.clone()))
+    match spec {
+        GeometrySpec::Extrude {
+            profile,
+            holes,
+            depth,
+            bevel_size,
+            bevel_segments,
+        } => Ok((
+            crate::procedural::build_extrude(
+                profile,
+                holes,
+                *depth,
+                *bevel_size,
+                *bevel_segments,
+            )?,
+            None,
+        )),
+        GeometrySpec::Lathe {
+            profile,
+            segments,
+            phi_start_deg,
+            phi_length_deg,
+        } => Ok((
+            crate::procedural::build_lathe(
+                profile,
+                *segments,
+                *phi_start_deg,
+                *phi_length_deg,
+            )?,
+            None,
+        )),
+        GeometrySpec::Sweep {
+            profile,
+            path,
+            closed_path,
+            scale_end,
+            twist_deg,
+        } => Ok((
+            crate::procedural::build_sweep(
+                profile,
+                path,
+                *closed_path,
+                *scale_end,
+                *twist_deg,
+            )?,
+            None,
+        )),
+        GeometrySpec::Text3D {
+            text,
+            font_path,
+            font_family,
+            size_m,
+            depth,
+            bevel_size,
+            curve_steps,
+            letter_spacing,
+        } => Ok((
+            crate::procedural::build_text3d(
+                text,
+                font_path.as_deref(),
+                font_family.as_deref(),
+                *size_m,
+                *depth,
+                *bevel_size,
+                *curve_steps,
+                *letter_spacing,
+            )?,
+            None,
+        )),
+        GeometrySpec::Csg { op, left, right } => Ok((
+            crate::csg::build_csg(*op, left, right, cache)?,
+            None,
+        )),
+        _ => {
+            let asset = load_asset_meshes(spec, cache)?;
+            Ok((asset.mesh.clone(), asset.default_material.clone()))
+        }
+    }
 }
 
 fn build_box(size: [f32; 3]) -> TriangleMesh {

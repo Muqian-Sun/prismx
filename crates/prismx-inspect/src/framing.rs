@@ -94,7 +94,7 @@ pub fn inspect_framing(
     let right = forward.cross(cam_up_hint).normalize_or_zero();
     let up = right.cross(forward).normalize_or_zero();
     let aspect = scene.width as f32 / scene.height.max(1) as f32;
-    let tan_half_fov = (scene.camera.fov_y_deg.to_radians() * 0.5).tan();
+    let tan_half_fov = (scene.camera.effective_fov_y_deg().to_radians() * 0.5).tan();
 
     let accum = (0..gh)
         .into_par_iter()
@@ -389,14 +389,11 @@ mod tests {
         SceneObject {
             id: id.into(),
             geometry: GeometrySpec::Box { size },
-            material: None,
             transform: TransformSpec {
                 position: pos,
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         }
     }
 
@@ -421,11 +418,7 @@ mod tests {
                 segments: 24,
                 rings: 12,
             },
-            material: None,
-            transform: TransformSpec::default(),
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
         scene.objects.push(make_box("wall", [2.5, 2.5, 0.2], [0.0, 0.0, 2.0]));
         // Object behind camera

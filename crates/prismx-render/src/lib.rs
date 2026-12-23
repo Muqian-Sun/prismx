@@ -14,8 +14,9 @@ pub use probe::{
 };
 pub use tonemap::{apply_tonemap, hdr_to_rgba8, tonemap_aces, tonemap_agx};
 
-use prismx_geom::{ResolvedObject, SessionAssetCache};
-use prismx_ir::{RenderEngine, RenderStillOptions, SceneDocument};
+use prismx_geom::{resolve_scene_objects, ResolvedObject, SessionAssetCache};
+use prismx_ir::{evaluate_scene_at, RenderEngine, RenderStillOptions, SceneDocument};
+use prismx_physics::solve_scene_constraints;
 use std::time::Instant;
 
 pub struct RenderedFrame {
@@ -46,6 +47,130 @@ pub fn render_hdr_frame_with_gbuffer(
     cached_probe: Option<&HostProbeReport>,
 ) -> Result<RenderedFrame, RenderError> {
     render_hdr_frame_with_options(scene, objects, options, true, cache, cached_gpu, cached_probe)
+}
+
+/// Renders a scene at its requested timeline time / frame, including optional
+/// multi-subframe shutter motion blur accumulation across keyframes & rigged glTF animations.
+pub fn render_scene_frame(
+    scene: &SceneDocument,
+    options: &RenderStillOptions,
+    mut cache: Option<&mut SessionAssetCache>,
+    mut cached_gpu: Option<&mut Option<GpuContext>>,
+    cached_probe: Option<&HostProbeReport>,
+) -> Result<RenderedFrame, RenderError> {
+    let t0 = Instant::now();
+    let fps = scene.timeline.fps.max(1.0);
+    let base_time = options
+        .time_s
+        .or_else(|| options.frame.map(|f| f as f32 / fps))
+        .unwrap_or(0.0);
+
+    let has_animation =
+        !scene.animations.is_empty() || scene.objects.iter().any(|o| o.animation_clip.is_some());
+    let subframes = options.motion_blur_subframes.clamp(1, 32);
+    let shutter_s = (scene.camera.shutter_angle_deg.clamp(0.0, 360.0) / 360.0) / fps;
+
+    if has_animation && subframes > 1 && shutter_s > 1e-5 {
+        let mut sub_opts = options.clone();
+        sub_opts.denoise = false;
+        if matches!(options.engine, RenderEngine::PathTrace) {
+            sub_opts.samples = (options.samples / subframes).max(1);
+        }
+
+        let mut accum_rgba: Option<Vec<[f32; 4]>> = None;
+        let mut last_gbuf_albedo = None;
+        let mut last_gbuf_normal = None;
+        let mut last_gbuf_depth = None;
+        let mut last_gbuf_ids = None;
+        let mut engine_used = options.engine;
+        let mut backend_used = String::new();
+        let mut gpu_device = None;
+
+        for k in 0..subframes {
+            let frac = (k as f32 + 0.5) / subframes as f32 - 0.5;
+            let sample_t = (base_time + frac * shutter_s).max(0.0);
+            let eval_scene = evaluate_scene_at(scene, sample_t);
+            let mut objects = resolve_scene_objects(&eval_scene, cache.as_deref_mut())?;
+            solve_scene_constraints(&eval_scene, &mut objects)
+                .map_err(|e| RenderError::InvalidParam(e.to_string()))?;
+
+            sub_opts.seed = options.seed.wrapping_add(k as u64 * 7919);
+            let want_gbuf =
+                options.denoise && matches!(options.engine, RenderEngine::PathTrace) && k == subframes / 2;
+            let sub_frame = render_hdr_frame_with_options(
+                &eval_scene,
+                &objects,
+                &sub_opts,
+                want_gbuf,
+                cache.as_deref_mut(),
+                cached_gpu.as_deref_mut(),
+                cached_probe,
+            )?;
+
+            engine_used = sub_frame.engine_used;
+            backend_used = sub_frame.backend_used;
+            gpu_device = sub_frame.gpu_device;
+
+            match &mut accum_rgba {
+                Some(acc) => {
+                    for (dst, src) in acc.iter_mut().zip(sub_frame.hdr.rgba.iter()) {
+                        dst[0] += src[0];
+                        dst[1] += src[1];
+                        dst[2] += src[2];
+                        dst[3] += src[3];
+                    }
+                }
+                None => {
+                    accum_rgba = Some(sub_frame.hdr.rgba);
+                }
+            }
+            if want_gbuf {
+                last_gbuf_albedo = sub_frame.hdr.albedo;
+                last_gbuf_normal = sub_frame.hdr.normal;
+                last_gbuf_depth = sub_frame.hdr.depth;
+                last_gbuf_ids = sub_frame.hdr.object_ids;
+            }
+        }
+
+        let inv_k = 1.0 / subframes as f32;
+        let mut rgba = accum_rgba.unwrap_or_default();
+        for px in &mut rgba {
+            px[0] *= inv_k;
+            px[1] *= inv_k;
+            px[2] *= inv_k;
+            px[3] *= inv_k;
+        }
+        let mut hdr = HdrFrameBuffer {
+            width: scene.width,
+            height: scene.height,
+            rgba,
+            albedo: last_gbuf_albedo,
+            normal: last_gbuf_normal,
+            depth: last_gbuf_depth,
+            object_ids: last_gbuf_ids,
+        };
+        if options.denoise && matches!(options.engine, RenderEngine::PathTrace) {
+            denoise_a_trous(&mut hdr, options.denoise_iterations);
+        }
+        return Ok(RenderedFrame {
+            hdr,
+            engine_used,
+            backend_used,
+            gpu_device,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let eval_scene = if options.time_s.is_some() || options.frame.is_some() || has_animation {
+        evaluate_scene_at(scene, base_time)
+    } else {
+        scene.clone()
+    };
+    let mut objects = resolve_scene_objects(&eval_scene, cache.as_deref_mut())?;
+    solve_scene_constraints(&eval_scene, &mut objects)
+        .map_err(|e| RenderError::InvalidParam(e.to_string()))?;
+
+    render_hdr_frame(&eval_scene, &objects, options, cache, cached_gpu, cached_probe)
 }
 
 fn render_hdr_frame_with_options(
@@ -299,10 +424,8 @@ mod tests {
             id: "floor".into(),
             geometry: GeometrySpec::Plane { width: 10.0, depth: 10.0 },
             material: Some("floor".into()),
-            transform: TransformSpec::default(),
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
             is_static_support: true,
+            ..Default::default()
         });
         scene.objects.push(SceneObject {
             id: "gold_ball".into(),
@@ -312,9 +435,7 @@ mod tests {
                 position: [-0.8, 0.5, 0.0],
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
         scene.objects.push(SceneObject {
             id: "glass_ball".into(),
@@ -324,9 +445,7 @@ mod tests {
                 position: [0.8, 0.45, 0.3],
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
         scene.objects.push(SceneObject {
             id: "glb_crate".into(),
@@ -335,14 +454,11 @@ mod tests {
                 node: None,
                 up_axis: Default::default(),
             },
-            material: None,
             transform: TransformSpec {
                 position: [0.0, 0.35, -0.4],
                 ..Default::default()
             },
-            forward_axis: [0.0, 0.0, 1.0],
-            visible: true,
-            is_static_support: false,
+            ..Default::default()
         });
 
         let resolved = resolve_scene_objects(&scene, None).unwrap();
@@ -361,6 +477,7 @@ mod tests {
             tone_mapper: ToneMapper::AgX,
             format: OutputFormat::Exr,
             output_path: dir.path().join("pt.exr").to_string_lossy().into_owned(),
+            ..Default::default()
         };
         let pt_res = render_hdr_frame(&scene, &resolved, &pt_opts, None, None, Some(&probe)).unwrap();
         assert_eq!(pt_res.backend_used, "cpu");
@@ -391,6 +508,7 @@ mod tests {
                 tone_mapper: ToneMapper::AgX,
                 format: OutputFormat::Png,
                 output_path: dir.path().join("gpu.png").to_string_lossy().into_owned(),
+                ..Default::default()
             };
             let gpu_res = render_hdr_frame(&scene, &resolved, &raster_opts, None, None, Some(&probe)).unwrap();
             assert_eq!(gpu_res.backend_used, probe.gpu_backend.clone().unwrap());
@@ -412,6 +530,7 @@ mod tests {
                 tone_mapper: ToneMapper::AgX,
                 format: OutputFormat::Png,
                 output_path: dir.path().join("gpu_pt.png").to_string_lossy().into_owned(),
+                ..Default::default()
             };
             let gpu_pt_res = render_hdr_frame(&scene, &resolved, &gpu_pt_opts, None, None, Some(&probe)).unwrap();
             assert_eq!(gpu_pt_res.backend_used, probe.gpu_backend.clone().unwrap());
@@ -421,6 +540,123 @@ mod tests {
                 pt_rgba8.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();
             assert!(pt_distinct.len() > 200, "GPU PathTrace appears blank: distinct={}", pt_distinct.len());
             write_png(&gpu_pt_opts.output_path, gpu_pt_res.hdr.width, gpu_pt_res.hdr.height, pt_rgba8).unwrap();
+        }
+    }
+
+    #[test]
+    fn dof_motion_blur_and_gpu_instancing_render_correctly() {
+        use prismx_ir::{AnimationTrackSpec, ArrayPatternSpec, EasingSpec, Keyframe};
+
+        let mut scene = SceneDocument {
+            width: 128,
+            height: 72,
+            camera: CameraSpec {
+                position: [0.0, 0.8, 3.2],
+                target: [0.0, 0.5, 0.0],
+                focal_length_mm: Some(50.0),
+                f_stop: Some(1.4),
+                focus_target_id: Some("bg".into()),
+                shutter_angle_deg: 180.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        scene.lights.push(LightSpec::Directional {
+            direction: [-0.5, -1.0, -0.4],
+            color: [1.0, 1.0, 1.0],
+            intensity: 4.0,
+        });
+        scene.materials.insert(
+            "red".into(),
+            MaterialSpec {
+                base_color: [0.95, 0.15, 0.15, 1.0],
+                roughness: 0.4,
+                ..Default::default()
+            },
+        );
+        // Foreground fast-moving box + background Grid array (16 instances)
+        scene.objects.push(SceneObject {
+            id: "fg".into(),
+            geometry: GeometrySpec::Box {
+                size: [0.6, 0.6, 0.6],
+            },
+            material: Some("red".into()),
+            transform: TransformSpec {
+                position: [0.0, 0.5, 1.8],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        scene.objects.push(SceneObject {
+            id: "bg".into(),
+            geometry: GeometrySpec::Box {
+                size: [0.3, 0.3, 0.3],
+            },
+            transform: TransformSpec {
+                position: [-0.6, 0.5, -0.5],
+                ..Default::default()
+            },
+            array_pattern: Some(ArrayPatternSpec::Grid {
+                count_x: 4,
+                count_y: 2,
+                count_z: 2,
+                spacing: [0.4, 0.4, 0.4],
+            }),
+            ..Default::default()
+        });
+        scene.animations.push(AnimationTrackSpec::ObjectPosition {
+            object_id: "fg".into(),
+            keyframes: vec![
+                Keyframe {
+                    time_s: 0.0,
+                    value: [-1.5, 0.5, 1.8],
+                    easing: EasingSpec::Linear,
+                },
+                Keyframe {
+                    time_s: 1.0,
+                    value: [1.5, 0.5, 1.8],
+                    easing: EasingSpec::Linear,
+                },
+            ],
+        });
+
+        let blur_opts = RenderStillOptions {
+            engine: RenderEngine::PathTrace,
+            backend: RenderBackend::Cpu,
+            samples: 8,
+            max_bounces: 2,
+            time_s: Some(0.5),
+            motion_blur_subframes: 4,
+            ..Default::default()
+        };
+        let blur_frame = render_scene_frame(&scene, &blur_opts, None, None, None).unwrap();
+        assert_eq!(blur_frame.hdr.rgba.len(), 128 * 72);
+
+        let static_opts = RenderStillOptions {
+            motion_blur_subframes: 1,
+            ..blur_opts.clone()
+        };
+        let static_frame = render_scene_frame(&scene, &static_opts, None, None, None).unwrap();
+        let diff: f32 = blur_frame
+            .hdr
+            .rgba
+            .iter()
+            .zip(static_frame.hdr.rgba.iter())
+            .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
+            .sum();
+        assert!(diff > 5.0, "expected motion blur to diverge from 1-subframe render, diff={diff}");
+
+        let probe = probe_host();
+        if probe.gpu_available {
+            let gpu_inst_opts = RenderStillOptions {
+                engine: RenderEngine::Raster,
+                backend: RenderBackend::Gpu,
+                time_s: Some(0.5),
+                motion_blur_subframes: 1,
+                ..Default::default()
+            };
+            let inst_res = render_scene_frame(&scene, &gpu_inst_opts, None, None, Some(&probe)).unwrap();
+            assert!(inst_res.hdr.rgba.iter().all(|p| p.iter().all(|v| v.is_finite())));
         }
     }
 }

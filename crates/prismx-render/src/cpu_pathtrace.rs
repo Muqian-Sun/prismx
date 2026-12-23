@@ -2,7 +2,10 @@ use crate::probe::RenderError;
 use crate::tonemap::sanitize_rgb;
 use glam::{Mat3, Vec3};
 use prismx_geom::{load_env_map, EnvMap, LoadedTexture, ResolvedObject, SceneBvh, SessionAssetCache};
-use prismx_ir::{AlignAxis, EnvironmentSpec, LightSpec, MaterialSpec, ProceduralTextureSpec, RenderEngine, SceneDocument};
+use prismx_ir::{
+    AlignAxis, CameraSpec, EnvironmentSpec, LightSpec, MaterialSpec, ProceduralTextureSpec,
+    RenderEngine, SceneDocument,
+};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
@@ -783,6 +786,60 @@ fn clamp_contrib(contrib: Vec3, bounce: u32, indirect_clamp: f32) -> Vec3 {
     }
 }
 
+pub(crate) fn resolve_camera_optics(camera: &CameraSpec, objects: &[ResolvedObject]) -> (f32, f32, f32) {
+    let fov_y_deg = camera.effective_fov_y_deg();
+    let cam_pos = Vec3::from_array(camera.position);
+    let cam_target = Vec3::from_array(camera.target);
+
+    let focus_dist = if let Some(fd) = camera.focus_distance_m {
+        fd.max(0.05)
+    } else if let Some(tid) = &camera.focus_target_id {
+        objects
+            .iter()
+            .find(|o| o.id == *tid)
+            .map(|o| (Vec3::from_array(o.world_aabb.center()) - cam_pos).length().max(0.05))
+            .unwrap_or_else(|| (cam_target - cam_pos).length().max(0.05))
+    } else {
+        (cam_target - cam_pos).length().max(0.05)
+    };
+
+    let lens_radius = match camera.f_stop {
+        Some(n) if n.is_finite() && n >= 0.5 => {
+            let h_mm = if camera.sensor_height_mm.is_finite() && camera.sensor_height_mm > 0.0 {
+                camera.sensor_height_mm
+            } else {
+                24.0
+            };
+            let focal_mm = camera.focal_length_mm.unwrap_or_else(|| {
+                let tan_half = (fov_y_deg.to_radians() * 0.5).tan().max(1e-4);
+                h_mm / (2.0 * tan_half)
+            });
+            (focal_mm.max(1.0) * 0.001) / (2.0 * n)
+        }
+        _ => 0.0,
+    };
+
+    (fov_y_deg, focus_dist, lens_radius)
+}
+
+#[inline]
+fn sample_concentric_disk(u1: f32, u2: f32) -> (f32, f32) {
+    let sx = 2.0 * u1 - 1.0;
+    let sy = 2.0 * u2 - 1.0;
+    if sx.abs() < 1e-6 && sy.abs() < 1e-6 {
+        return (0.0, 0.0);
+    }
+    let (r, theta) = if sx.abs() > sy.abs() {
+        (sx, (std::f32::consts::FRAC_PI_4) * (sy / sx))
+    } else {
+        (
+            sy,
+            std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_4 * (sx / sy),
+        )
+    };
+    (r * theta.cos(), r * theta.sin())
+}
+
 pub fn render_cpu(
     scene: &SceneDocument,
     objects: &[ResolvedObject],
@@ -807,7 +864,8 @@ pub fn render_cpu(
     let right = forward.cross(cam_up_hint).normalize_or_zero();
     let up = right.cross(forward).normalize_or_zero();
     let aspect = width as f32 / height.max(1) as f32;
-    let tan_half_fov = (scene.camera.fov_y_deg.to_radians() * 0.5).tan();
+    let (fov_y_deg, focus_dist, lens_radius) = resolve_camera_optics(&scene.camera, objects);
+    let tan_half_fov = (fov_y_deg.to_radians() * 0.5).tan();
 
     let fast_raster = matches!(engine, RenderEngine::Raster);
     let spp = if fast_raster { 1 } else { samples.max(1) };
@@ -855,13 +913,22 @@ pub fn render_cpu(
                         };
                         let u = ((x as f32 + jx) / width as f32) * 2.0 - 1.0;
                         let v = 1.0 - ((y as f32 + jy) / height as f32) * 2.0;
-                        let dir = (forward
+                        let pinhole_dir = (forward
                             + right * (u * tan_half_fov * aspect)
                             + up * (v * tan_half_fov))
                             .normalize();
+                        let (ray_ro, ray_rd) = if lens_radius > 0.0 && !fast_raster {
+                            let (dx, dy) = sample_concentric_disk(rng.next_f32(), rng.next_f32());
+                            let plane_t = focus_dist / pinhole_dir.dot(forward).max(1e-4);
+                            let p_focus = cam_pos + pinhole_dir * plane_t;
+                            let ro_dof = cam_pos + right * (dx * lens_radius) + up * (dy * lens_radius);
+                            (ro_dof, (p_focus - ro_dof).normalize())
+                        } else {
+                            (cam_pos, pinhole_dir)
+                        };
                         let (sample_col, ghit) = trace_path(
-                            cam_pos,
-                            dir,
+                            ray_ro,
+                            ray_rd,
                             scene,
                             &bvh,
                             &materials,

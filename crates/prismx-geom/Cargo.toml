@@ -15,3 +15,10 @@ rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tobj.workspace = true
+manifold-rust.workspace = true
+earcutr.workspace = true
+ttf-parser.workspace = true
+fontdb.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -4,6 +4,9 @@ import type {
   AlignAnchor,
   AlignAxis,
   AssetInspectReport,
+  BakePhysicsReport,
+  CsgOp,
+  EasingInput,
   FramingReport,
   HostProbeReport,
   LightingReport,
@@ -12,10 +15,14 @@ import type {
   RenderBackend,
   RenderEngine,
   RenderStillResult,
+  RigidBodyType,
+  SettleReport,
   SpatialReport,
+  TimelineReport,
   ToneMapper,
   UpAxis,
   ValidateResult,
+  Vec2,
   Vec3,
   Vec4,
 } from './types.js';
@@ -52,6 +59,12 @@ export interface TransformInput {
   visible?: boolean;
   isStaticSupport?: boolean;
   material?: string;
+  instances?: Array<Record<string, unknown>>;
+  arrayPattern?: Record<string, unknown> | null;
+  rigidBody?: Record<string, unknown> | null;
+  animationClip?: string | null;
+  animationTimeS?: number | null;
+  morphWeights?: number[];
 }
 
 export class Scene {
@@ -64,6 +77,8 @@ export class Scene {
   materials: Record<string, Record<string, unknown>> = {};
   objects: Array<Record<string, unknown>> = [];
   constraints: Array<Record<string, unknown>> = [];
+  timeline: Record<string, unknown> = { fps: 24.0, duration_s: 0.0 };
+  animations: Array<Record<string, unknown>> = [];
 
   constructor(options: SceneOptions = {}) {
     this.id = options.id ?? 'scene';
@@ -92,6 +107,12 @@ export class Scene {
     fovYDeg?: number;
     near?: number;
     far?: number;
+    focalLengthMm?: number | null;
+    sensorHeightMm?: number;
+    fStop?: number | null;
+    focusDistanceM?: number | null;
+    focusTargetId?: string | null;
+    shutterAngleDeg?: number;
   }): this {
     this.camera = {
       position: opts.position,
@@ -100,6 +121,12 @@ export class Scene {
       fov_y_deg: opts.fovYDeg ?? 45.0,
       near: opts.near ?? 0.05,
       far: opts.far ?? 500.0,
+      focal_length_mm: opts.focalLengthMm ?? null,
+      sensor_height_mm: opts.sensorHeightMm ?? 24.0,
+      f_stop: opts.fStop ?? null,
+      focus_distance_m: opts.focusDistanceM ?? null,
+      focus_target_id: opts.focusTargetId ?? null,
+      shutter_angle_deg: opts.shutterAngleDeg ?? 0.0,
     };
     return this;
   }
@@ -341,8 +368,192 @@ export class Scene {
       forward_axis: opts?.forwardAxis ?? [0.0, 0.0, 1.0],
       visible: opts?.visible ?? true,
       is_static_support: opts?.isStaticSupport ?? false,
+      instances: opts?.instances ?? [],
+      array_pattern: opts?.arrayPattern ?? null,
+      rigid_body: opts?.rigidBody ?? null,
+      animation_clip: opts?.animationClip ?? null,
+      animation_time_s: opts?.animationTimeS ?? null,
+      morph_weights: opts?.morphWeights ?? [],
     });
     return this;
+  }
+
+  setRigidBody(
+    objectId: string,
+    opts?: {
+      bodyType?: RigidBodyType;
+      mass?: number;
+      restitution?: number;
+      friction?: number;
+      linearDamping?: number;
+      angularDamping?: number;
+      initialLinearVelocity?: Vec3;
+      initialAngularVelocity?: Vec3;
+    },
+  ): this {
+    const obj = this.objects.find((o) => o.id === objectId);
+    if (!obj) throw new Error(`unknown object '${objectId}'`);
+    obj.rigid_body = {
+      body_type: opts?.bodyType ?? 'dynamic',
+      mass: opts?.mass ?? 1.0,
+      restitution: opts?.restitution ?? 0.15,
+      friction: opts?.friction ?? 0.6,
+      linear_damping: opts?.linearDamping ?? 0.0,
+      angular_damping: opts?.angularDamping ?? 0.0,
+      initial_linear_velocity: opts?.initialLinearVelocity ?? [0.0, 0.0, 0.0],
+      initial_angular_velocity: opts?.initialAngularVelocity ?? [0.0, 0.0, 0.0],
+    };
+    return this;
+  }
+
+  setArrayPattern(objectId: string, pattern: Record<string, unknown>): this {
+    const obj = this.objects.find((o) => o.id === objectId);
+    if (!obj) throw new Error(`unknown object '${objectId}'`);
+    obj.array_pattern = pattern;
+    return this;
+  }
+
+  addExtrude(
+    id: string,
+    profile: Vec2[],
+    opts?: { holes?: Vec2[][]; depth?: number; bevelSize?: number; bevelSegments?: number } & TransformInput,
+  ): this {
+    return this.addObject(
+      id,
+      {
+        type: 'extrude',
+        profile,
+        holes: opts?.holes ?? [],
+        depth: opts?.depth ?? 0.2,
+        bevel_size: opts?.bevelSize ?? 0.0,
+        bevel_segments: opts?.bevelSegments ?? 2,
+      },
+      opts,
+    );
+  }
+
+  addLathe(
+    id: string,
+    profile: Vec2[],
+    opts?: { segments?: number; phiStartDeg?: number; phiLengthDeg?: number } & TransformInput,
+  ): this {
+    return this.addObject(
+      id,
+      {
+        type: 'lathe',
+        profile,
+        segments: opts?.segments ?? 32,
+        phi_start_deg: opts?.phiStartDeg ?? 0.0,
+        phi_length_deg: opts?.phiLengthDeg ?? 360.0,
+      },
+      opts,
+    );
+  }
+
+  addSweep(
+    id: string,
+    profile: Vec2[],
+    sweepPath: Vec3[],
+    opts?: { closedPath?: boolean; scaleEnd?: number; twistDeg?: number } & TransformInput,
+  ): this {
+    return this.addObject(
+      id,
+      {
+        type: 'sweep',
+        profile,
+        path: sweepPath,
+        closed_path: opts?.closedPath ?? false,
+        scale_end: opts?.scaleEnd ?? 1.0,
+        twist_deg: opts?.twistDeg ?? 0.0,
+      },
+      opts,
+    );
+  }
+
+  addBevelBox(
+    id: string,
+    opts?: { size?: Vec3; bevelRadius?: number; bevelSegments?: number } & TransformInput,
+  ): this {
+    return this.addObject(
+      id,
+      {
+        type: 'bevel_box',
+        size: opts?.size ?? [1.0, 1.0, 1.0],
+        bevel_radius: opts?.bevelRadius ?? 0.05,
+        bevel_segments: opts?.bevelSegments ?? 2,
+      },
+      opts,
+    );
+  }
+
+  addText3d(
+    id: string,
+    text: string,
+    opts?: {
+      fontPath?: string | null;
+      fontFamily?: string | null;
+      sizeM?: number;
+      depth?: number;
+      bevelSize?: number;
+      curveSteps?: number;
+      letterSpacing?: number;
+    } & TransformInput,
+  ): this {
+    return this.addObject(
+      id,
+      {
+        type: 'text_3d',
+        text,
+        font_path: opts?.fontPath ?? null,
+        font_family: opts?.fontFamily ?? null,
+        size_m: opts?.sizeM ?? 1.0,
+        depth: opts?.depth ?? 0.2,
+        bevel_size: opts?.bevelSize ?? 0.0,
+        curve_steps: opts?.curveSteps ?? 8,
+        letter_spacing: opts?.letterSpacing ?? 0.0,
+      },
+      opts,
+    );
+  }
+
+  addCsg(
+    id: string,
+    op: CsgOp,
+    leftGeometry: Record<string, unknown>,
+    rightGeometry: Record<string, unknown>,
+    opts?: {
+      leftPosition?: Vec3;
+      leftRotationDeg?: Vec3;
+      leftScale?: Vec3;
+      rightPosition?: Vec3;
+      rightRotationDeg?: Vec3;
+      rightScale?: Vec3;
+    } & TransformInput,
+  ): this {
+    return this.addObject(
+      id,
+      {
+        type: 'csg',
+        op,
+        left: {
+          geometry: leftGeometry,
+          transform: {
+            position: opts?.leftPosition ?? [0.0, 0.0, 0.0],
+            rotation_deg: opts?.leftRotationDeg ?? [0.0, 0.0, 0.0],
+            scale: opts?.leftScale ?? [1.0, 1.0, 1.0],
+          },
+        },
+        right: {
+          geometry: rightGeometry,
+          transform: {
+            position: opts?.rightPosition ?? [0.0, 0.0, 0.0],
+            rotation_deg: opts?.rightRotationDeg ?? [0.0, 0.0, 0.0],
+            scale: opts?.rightScale ?? [1.0, 1.0, 1.0],
+          },
+        },
+      },
+      opts,
+    );
   }
 
   addBox(id: string, opts?: { size?: Vec3 } & TransformInput): this {
@@ -456,6 +667,169 @@ export class Scene {
     return this;
   }
 
+  setTimeline(opts?: { fps?: number; durationS?: number }): this {
+    this.timeline = {
+      fps: opts?.fps ?? 24.0,
+      duration_s: opts?.durationS ?? 0.0,
+    };
+    return this;
+  }
+
+  private static normalizeEasing(easing?: EasingInput): Record<string, unknown> {
+    if (!easing) return { type: 'linear' };
+    return typeof easing === 'string' ? { type: easing } : easing;
+  }
+
+  private static normalizeKeyframes<T>(
+    keyframes: Array<{ timeS: number; value: T; easing?: EasingInput }>,
+  ): Array<Record<string, unknown>> {
+    return keyframes.map((kf) => ({
+      time_s: kf.timeS,
+      value: kf.value,
+      easing: Scene.normalizeEasing(kf.easing),
+    }));
+  }
+
+  animateObjectPosition(
+    objectId: string,
+    keyframes: Array<{ timeS: number; value: Vec3; easing?: EasingInput }>,
+  ): this {
+    this.animations.push({
+      type: 'object_position',
+      object_id: objectId,
+      keyframes: Scene.normalizeKeyframes(keyframes),
+    });
+    return this;
+  }
+
+  animateObjectRotation(
+    objectId: string,
+    keyframes: Array<{ timeS: number; value: Vec3; easing?: EasingInput }>,
+  ): this {
+    this.animations.push({
+      type: 'object_rotation_deg',
+      object_id: objectId,
+      keyframes: Scene.normalizeKeyframes(keyframes),
+    });
+    return this;
+  }
+
+  animateObjectScale(
+    objectId: string,
+    keyframes: Array<{ timeS: number; value: Vec3; easing?: EasingInput }>,
+  ): this {
+    this.animations.push({
+      type: 'object_scale',
+      object_id: objectId,
+      keyframes: Scene.normalizeKeyframes(keyframes),
+    });
+    return this;
+  }
+
+  animateMorphWeight(
+    objectId: string,
+    targetIndex: number,
+    keyframes: Array<{ timeS: number; value: number; easing?: EasingInput }>,
+  ): this {
+    this.animations.push({
+      type: 'object_morph_weight',
+      object_id: objectId,
+      target_index: targetIndex,
+      keyframes: Scene.normalizeKeyframes(keyframes),
+    });
+    return this;
+  }
+
+  animateMaterialColor(
+    materialId: string,
+    keyframes: Array<{ timeS: number; value: Vec4; easing?: EasingInput }>,
+  ): this {
+    this.animations.push({
+      type: 'material_base_color',
+      material_id: materialId,
+      keyframes: Scene.normalizeKeyframes(keyframes),
+    });
+    return this;
+  }
+
+  animateMaterialRoughness(
+    materialId: string,
+    keyframes: Array<{ timeS: number; value: number; easing?: EasingInput }>,
+  ): this {
+    this.animations.push({
+      type: 'material_roughness',
+      material_id: materialId,
+      keyframes: Scene.normalizeKeyframes(keyframes),
+    });
+    return this;
+  }
+
+  animateLightIntensity(
+    lightIndex: number,
+    keyframes: Array<{ timeS: number; value: number; easing?: EasingInput }>,
+  ): this {
+    this.animations.push({
+      type: 'light_intensity',
+      light_index: lightIndex,
+      keyframes: Scene.normalizeKeyframes(keyframes),
+    });
+    return this;
+  }
+
+  animateCameraPosition(keyframes: Array<{ timeS: number; value: Vec3; easing?: EasingInput }>): this {
+    this.animations.push({ type: 'camera_position', keyframes: Scene.normalizeKeyframes(keyframes) });
+    return this;
+  }
+
+  animateCameraTarget(keyframes: Array<{ timeS: number; value: Vec3; easing?: EasingInput }>): this {
+    this.animations.push({ type: 'camera_target', keyframes: Scene.normalizeKeyframes(keyframes) });
+    return this;
+  }
+
+  animateCameraFocalLength(keyframes: Array<{ timeS: number; value: number; easing?: EasingInput }>): this {
+    this.animations.push({ type: 'camera_focal_length', keyframes: Scene.normalizeKeyframes(keyframes) });
+    return this;
+  }
+
+  animateCameraOrbit(opts?: {
+    target?: Vec3;
+    radius?: number;
+    elevationDeg?: number;
+    startAzimuthDeg?: number;
+    endAzimuthDeg?: number;
+    startTimeS?: number;
+    endTimeS?: number;
+    easing?: EasingInput;
+  }): this {
+    this.animations.push({
+      type: 'camera_orbit',
+      target: opts?.target ?? [0.0, 0.5, 0.0],
+      radius: opts?.radius ?? 4.0,
+      elevation_deg: opts?.elevationDeg ?? 20.0,
+      start_azimuth_deg: opts?.startAzimuthDeg ?? 0.0,
+      end_azimuth_deg: opts?.endAzimuthDeg ?? 360.0,
+      start_time_s: opts?.startTimeS ?? 0.0,
+      end_time_s: opts?.endTimeS ?? 2.0,
+      easing: Scene.normalizeEasing(opts?.easing),
+    });
+    return this;
+  }
+
+  animateCameraSpline(
+    points: Vec3[],
+    opts?: { startTimeS?: number; endTimeS?: number; closed?: boolean; easing?: EasingInput },
+  ): this {
+    this.animations.push({
+      type: 'camera_spline',
+      points,
+      start_time_s: opts?.startTimeS ?? 0.0,
+      end_time_s: opts?.endTimeS ?? 2.0,
+      closed: opts?.closed ?? false,
+      easing: Scene.normalizeEasing(opts?.easing),
+    });
+    return this;
+  }
+
   toIr(): Record<string, unknown> {
     return {
       id: this.id,
@@ -467,6 +841,8 @@ export class Scene {
       materials: this.materials,
       objects: this.objects,
       constraints: this.constraints,
+      timeline: this.timeline,
+      animations: this.animations,
     };
   }
 
@@ -514,6 +890,90 @@ export class Scene {
     );
   }
 
+  async settle(opts?: {
+    durationS?: number;
+    substepsPerSec?: number;
+    gravity?: Vec3;
+    apply?: boolean;
+    session?: PrismxSession;
+  }): Promise<SettleReport> {
+    const report = await invokeEngine<SettleReport>(
+      {
+        op: 'settle_physics',
+        scene: this.toIr(),
+        duration_s: opts?.durationS ?? 2.5,
+        substeps_per_sec: opts?.substepsPerSec ?? 120,
+        gravity: opts?.gravity ?? [0.0, -9.81, 0.0],
+      },
+      { session: opts?.session },
+    );
+    if (opts?.apply ?? true) {
+      const map = new Map(report.objects.map((p) => [p.id, p]));
+      for (const obj of this.objects) {
+        const settled = map.get(obj.id as string);
+        if (settled) {
+          const xf = obj.transform as Record<string, unknown>;
+          xf.position = settled.position;
+          xf.rotation_deg = settled.rotation_deg;
+        }
+      }
+    }
+    return report;
+  }
+
+  async bakePhysics(opts?: {
+    durationS?: number;
+    fps?: number;
+    substepsPerSec?: number;
+    gravity?: Vec3;
+    apply?: boolean;
+    session?: PrismxSession;
+  }): Promise<BakePhysicsReport> {
+    const dur = opts?.durationS ?? 2.5;
+    const fps = opts?.fps ?? 24.0;
+    const report = await invokeEngine<BakePhysicsReport>(
+      {
+        op: 'bake_physics',
+        scene: this.toIr(),
+        duration_s: dur,
+        fps,
+        substeps_per_sec: opts?.substepsPerSec ?? 120,
+        gravity: opts?.gravity ?? [0.0, -9.81, 0.0],
+      },
+      { session: opts?.session },
+    );
+    if (opts?.apply ?? true) {
+      this.animations.push(...report.tracks);
+      this.timeline.fps = fps;
+      this.timeline.duration_s = Math.max(Number(this.timeline.duration_s ?? 0), dur);
+    }
+    return report;
+  }
+
+  async inspectTimeline(opts?: {
+    startFrame?: number;
+    endFrame?: number | null;
+    fps?: number | null;
+    frameStep?: number;
+    rayGridWidth?: number;
+    rayGridHeight?: number;
+    session?: PrismxSession;
+  }): Promise<TimelineReport> {
+    return invokeEngine<TimelineReport>(
+      {
+        op: 'inspect_timeline',
+        scene: this.toIr(),
+        start_frame: opts?.startFrame ?? 0,
+        end_frame: opts?.endFrame ?? null,
+        fps: opts?.fps ?? null,
+        frame_step: opts?.frameStep ?? 1,
+        ray_grid_width: opts?.rayGridWidth ?? 128,
+        ray_grid_height: opts?.rayGridHeight ?? 72,
+      },
+      { session: opts?.session },
+    );
+  }
+
   async renderStill(
     outputPath: string,
     opts?: {
@@ -526,6 +986,9 @@ export class Scene {
       toneMapper?: ToneMapper;
       denoise?: boolean;
       denoiseIterations?: number;
+      timeS?: number | null;
+      frame?: number | null;
+      motionBlurSubframes?: number;
       format?: OutputFormat;
       session?: PrismxSession;
     },
@@ -546,6 +1009,9 @@ export class Scene {
           tone_mapper: opts?.toneMapper ?? 'agx',
           denoise: opts?.denoise ?? false,
           denoise_iterations: opts?.denoiseIterations ?? 3,
+          time_s: opts?.timeS ?? null,
+          frame: opts?.frame ?? null,
+          motion_blur_subframes: opts?.motionBlurSubframes ?? 1,
           format,
           output_path: outputPath,
         },

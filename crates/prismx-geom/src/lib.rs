@@ -1,14 +1,20 @@
 pub mod bvh;
 pub mod cache;
+pub mod csg;
 pub mod env_map;
 pub mod loader;
 pub mod primitives;
+pub mod procedural;
 pub mod resolve;
 
 pub use bvh::{RayHitInfo, SceneBvh, WorldTri};
 pub use cache::SessionAssetCache;
+pub use csg::build_csg;
 pub use env_map::{load_env_map, EnvMap};
-pub use loader::{inspect_asset, load_asset_meshes, AssetInspectReport, LoadedAsset, LoadedMaterial, LoadedTexture};
+pub use loader::{
+    evaluate_asset_mesh, inspect_asset, load_asset_meshes, AssetInspectReport, LoadedAsset,
+    LoadedMaterial, LoadedTexture,
+};
 pub use primitives::{
     build_geometry_mesh, build_primitive_mesh, compute_aabb, ensure_normals, filter_degenerate_tris,
     transform_mesh, Aabb3, TriangleMesh,

@@ -273,6 +273,110 @@ class PrismxSdkTests(unittest.TestCase):
             else:
                 self.assertEqual(raster_res["backend_used"], "cpu")
 
+    def test_m2_procedural_csg_physics_and_timeline(self) -> None:
+        with prismx.PrismxSession() as sess, tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            scene = prismx.Scene(width=160, height=90)
+            scene.set_camera(
+                position=[0.0, 1.8, 7.2],
+                target=[0.0, 0.5, 0.0],
+                focal_length_mm=35.0,
+                f_stop=2.0,
+                focus_target_id="machined",
+                shutter_angle_deg=180.0,
+            )
+            scene.set_timeline(fps=24.0, duration_s=1.0)
+            scene.add_directional_light(direction=[-0.4, -1.0, -0.3], intensity=4.0)
+            scene.add_plane("floor", width=20.0, depth=20.0, is_static_support=True)
+
+            # Procedural modeling (extrude w/ hole, lathe, sweep), pure-Rust CSG, and instanced array
+            scene.add_extrude(
+                "plate",
+                [[-0.3, -0.3], [0.3, -0.3], [0.3, 0.3], [-0.3, 0.3]],
+                holes=[[[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]]],
+                depth=0.25,
+                position=[-1.5, 0.5, 0.2],
+            )
+            scene.set_rigid_body("plate", body_type="static")
+            scene.place_on("plate", "floor")
+
+            scene.add_lathe(
+                "vase",
+                [[0.15, 0.0], [0.24, 0.25], [0.16, 0.55]],
+                segments=16,
+                position=[-1.5, 0.5, -1.1],
+            )
+            scene.set_rigid_body("vase", body_type="static")
+            scene.place_on("vase", "floor")
+
+            scene.add_sweep(
+                "pipe",
+                [[-0.07, -0.07], [0.07, -0.07], [0.07, 0.07], [-0.07, 0.07]],
+                [[0.0, 0.0, 0.0], [0.0, 0.4, 0.0], [0.25, 0.7, 0.0]],
+                position=[0.0, 0.5, -1.4],
+            )
+            scene.set_rigid_body("pipe", body_type="static")
+            scene.place_on("pipe", "floor")
+
+            scene.add_sphere("dots", radius=0.12, position=[-2.3, 0.12, 1.0])
+            scene.set_rigid_body("dots", body_type="static")
+            scene.set_array_pattern("dots", {"type": "linear", "count": 3, "offset": [0.0, 0.0, -0.45]})
+
+            # Dynamic CSG machined block settled deterministically onto the floor
+            scene.add_csg(
+                "machined",
+                "difference",
+                {"type": "bevel_box", "size": [1.0, 0.8, 1.0], "bevel_radius": 0.06, "bevel_segments": 2},
+                {"type": "cylinder", "radius_top": 0.25, "radius_bottom": 0.25, "height": 1.2, "segments": 16},
+                position=[0.0, 1.2, 0.0],
+            )
+
+            settled = scene.settle(duration_s=2.0, apply=True, session=sess)
+            self.assertTrue(settled["settled_all"])
+            self.assertEqual(len(scene.inspect_spatial(session=sess)["collisions"]), 0)
+
+            baked = scene.bake_physics(duration_s=0.5, fps=24.0, apply=False, session=sess)
+            self.assertGreaterEqual(baked["frame_count"], 12)
+            self.assertGreaterEqual(len(baked["tracks"]), 2)
+
+            # Negative timeline check: animated mover collides through settled machined CSG part
+            scene.add_box("mover", size=[0.8, 0.8, 0.8], position=[-2.0, 0.4, 0.0])
+            scene.animate_object_position(
+                "mover",
+                [
+                    (0.0, [-2.0, 0.4, 0.0]),
+                    (0.5, [0.0, 0.4, 0.0]),
+                    (1.0, [2.0, 0.4, 1.5]),
+                ],
+            )
+            tl_bad = scene.inspect_timeline(start_frame=0, end_frame=24, session=sess)
+            bad_codes = {iv["code"] for iv in tl_bad["intervals"]}
+            self.assertIn("COLLISION_INTERVAL", bad_codes)
+
+            # Positive timeline check: non-colliding, non-occluding path clears all timeline issues
+            scene.animations = []
+            scene.animate_object_position(
+                "mover",
+                [
+                    (0.0, [1.6, 0.4, 0.0], "ease_in_out"),
+                    (1.0, [2.4, 0.4, 0.0], "ease_in_out"),
+                ],
+            )
+            tl_good = scene.inspect_timeline(start_frame=0, end_frame=24, session=sess)
+            self.assertEqual(len(tl_good["intervals"]), 0, tl_good["intervals"])
+
+            out_png = tmp / "m2_motion_blur.png"
+            scene.render_still(
+                out_png,
+                engine="path_trace",
+                backend="auto",
+                samples=4,
+                time_s=0.5,
+                motion_blur_subframes=2,
+                session=sess,
+            )
+            self.assertGreater(out_png.stat().st_size, 1000)
+
 
 if __name__ == "__main__":
     unittest.main()

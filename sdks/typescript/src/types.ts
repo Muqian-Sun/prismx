@@ -5,6 +5,16 @@ export type OutputFormat = 'png' | 'exr';
 export type UpAxis = 'y_up' | 'z_up';
 export type AlignAxis = 'x' | 'y' | 'z';
 export type AlignAnchor = 'min' | 'center' | 'max';
+export type CsgOp = 'union' | 'difference' | 'intersection';
+export type RigidBodyType = 'dynamic' | 'static' | 'kinematic';
+export type EasingSpec =
+  | { type: 'linear' }
+  | { type: 'ease_in' }
+  | { type: 'ease_out' }
+  | { type: 'ease_in_out' }
+  | { type: 'step' }
+  | { type: 'cubic_bezier'; p1: Vec2; p2: Vec2 };
+export type EasingInput = 'linear' | 'ease_in' | 'ease_out' | 'ease_in_out' | 'step' | EasingSpec;
 
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
@@ -195,4 +205,51 @@ export interface RenderStillResult {
 export interface ValidateResult {
   valid: boolean;
   diagnostics: Diagnostic[];
+}
+
+export interface SettledObjectPose {
+  id: string;
+  position: Vec3;
+  rotation_deg: Vec3;
+  settled: boolean;
+  linear_speed: number;
+  angular_speed: number;
+}
+
+export interface SettleReport {
+  timing_ms: number;
+  steps_simulated: number;
+  settled_all: boolean;
+  objects: SettledObjectPose[];
+}
+
+export interface BakePhysicsReport {
+  timing_ms: number;
+  fps: number;
+  frame_count: number;
+  tracks: Array<Record<string, unknown>>;
+}
+
+export interface TimelineIssueInterval {
+  code: string;
+  severity: string;
+  start_frame: number;
+  end_frame: number;
+  start_time_s: number;
+  end_time_s: number;
+  object_ids: string[];
+  message: string;
+}
+
+export interface TimelineReport {
+  timing_ms: number;
+  fps: number;
+  start_frame: number;
+  end_frame: number;
+  frame_step: number;
+  frames_evaluated: number;
+  peak_collision_mm: number;
+  min_visibility_pct: number;
+  peak_camera_accel: number;
+  intervals: TimelineIssueInterval[];
 }

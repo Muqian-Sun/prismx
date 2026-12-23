@@ -11,6 +11,9 @@ OutputFormat = Literal["png", "exr"]
 UpAxis = Literal["y_up", "z_up"]
 AlignAxis = Literal["x", "y", "z"]
 AlignAnchor = Literal["min", "center", "max"]
+CsgOp = Literal["union", "difference", "intersection"]
+RigidBodyType = Literal["dynamic", "static", "kinematic"]
+EasingName = Literal["linear", "ease_in", "ease_out", "ease_in_out", "step"]
 
 
 class CheckerTextureSpec(TypedDict, total=False):
@@ -210,3 +213,50 @@ class RenderStillResult(TypedDict):
 class ValidateResult(TypedDict):
     valid: bool
     diagnostics: list[dict[str, Any]]
+
+
+class SettledObjectPose(TypedDict):
+    id: str
+    position: list[float]
+    rotation_deg: list[float]
+    settled: bool
+    linear_speed: float
+    angular_speed: float
+
+
+class SettleReport(TypedDict):
+    timing_ms: float
+    steps_simulated: int
+    settled_all: bool
+    objects: list[SettledObjectPose]
+
+
+class BakePhysicsReport(TypedDict):
+    timing_ms: float
+    fps: float
+    frame_count: int
+    tracks: list[dict[str, Any]]
+
+
+class TimelineIssueInterval(TypedDict):
+    code: str
+    severity: str
+    start_frame: int
+    end_frame: int
+    start_time_s: float
+    end_time_s: float
+    object_ids: list[str]
+    message: str
+
+
+class TimelineReport(TypedDict):
+    timing_ms: float
+    fps: float
+    start_frame: int
+    end_frame: int
+    frame_step: int
+    frames_evaluated: int
+    peak_collision_mm: float
+    min_visibility_pct: float
+    peak_camera_accel: float
+    intervals: list[TimelineIssueInterval]

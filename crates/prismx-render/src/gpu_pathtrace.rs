@@ -1,4 +1,6 @@
-use crate::cpu_pathtrace::{build_material_table, resolve_scene_env, HdrFrameBuffer};
+use crate::cpu_pathtrace::{
+    build_material_table, resolve_camera_optics, resolve_scene_env, HdrFrameBuffer,
+};
 use crate::gpu_raster::{env_uniform_values, pack_gpu_lights, upload_env_texture, GpuContext};
 use crate::probe::RenderError;
 use bytemuck::{Pod, Zeroable};
@@ -281,7 +283,8 @@ pub fn render_gpu_pathtrace(
     let right = forward.cross(cam_up_hint).normalize_or_zero();
     let up = right.cross(forward).normalize_or_zero();
     let aspect = width as f32 / height.max(1) as f32;
-    let tan_half_fov = (scene.camera.fov_y_deg.to_radians() * 0.5).tan();
+    let (fov_y_deg, focus_dist, lens_radius) = resolve_camera_optics(&scene.camera, objects);
+    let tan_half_fov = (fov_y_deg.to_radians() * 0.5).tan();
 
     let (env_solid, env_zenith, env_horizon, env_ground, env_rot) =
         env_uniform_values(&scene.environment);
@@ -409,7 +412,7 @@ pub fn render_gpu_pathtrace(
             env_zenith,
             env_horizon,
             env_ground,
-            misc_f: [env_rot, indirect_clamp, 0.0, 0.0],
+            misc_f: [env_rot, indirect_clamp, focus_dist, lens_radius],
             dims: [width, height, batch, sample_offset],
             counts: [tri_count, light_count, max_bounces.max(1), seed_lo],
             counts2: [seed_hi, total_spp, if with_gbuffer { 1 } else { 0 }, 0],
