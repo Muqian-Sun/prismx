@@ -2,7 +2,7 @@ use crate::probe::RenderError;
 use crate::tonemap::sanitize_rgb;
 use glam::{Mat3, Vec3};
 use prismx_geom::{load_env_map, EnvMap, LoadedTexture, ResolvedObject, SceneBvh, SessionAssetCache};
-use prismx_ir::{EnvironmentSpec, LightSpec, MaterialSpec, RenderEngine, SceneDocument};
+use prismx_ir::{AlignAxis, EnvironmentSpec, LightSpec, MaterialSpec, ProceduralTextureSpec, RenderEngine, SceneDocument};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
@@ -13,6 +13,10 @@ pub struct HdrFrameBuffer {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<[f32; 4]>,
+    pub albedo: Option<Vec<[f32; 3]>>,
+    pub normal: Option<Vec<[f32; 3]>>,
+    pub depth: Option<Vec<f32>>,
+    pub object_ids: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,7 +28,12 @@ pub(crate) struct RenderMaterial {
     pub ior: f32,
     pub transmission: f32,
     pub clearcoat: f32,
+    pub subsurface: f32,
+    pub subsurface_color: Option<[f32; 3]>,
+    pub sheen: f32,
+    pub sheen_tint: [f32; 3],
     pub texture: Option<Arc<LoadedTexture>>,
+    pub procedural: Option<ProceduralTextureSpec>,
 }
 
 impl Default for RenderMaterial {
@@ -37,7 +46,101 @@ impl Default for RenderMaterial {
             ior: 1.5,
             transmission: 0.0,
             clearcoat: 0.0,
+            subsurface: 0.0,
+            subsurface_color: None,
+            sheen: 0.0,
+            sheen_tint: [1.0, 1.0, 1.0],
             texture: None,
+            procedural: None,
+        }
+    }
+}
+
+#[inline]
+fn hash3_noise(ix: i32, iy: i32, iz: i32) -> f32 {
+    let n = ix
+        .wrapping_mul(15731)
+        .wrapping_add(iy.wrapping_mul(789221))
+        .wrapping_add(iz.wrapping_mul(1376312589));
+    let u_n = n as u32;
+    let m = (u_n ^ (u_n >> 13)).wrapping_mul(1274126177);
+    let m = m ^ (m >> 16);
+    (m & 0x00ff_ffff) as f32 * (1.0 / 16777216.0)
+}
+
+fn value_noise_3d(p: Vec3) -> f32 {
+    let fl = p.floor();
+    let ix = fl.x as i32;
+    let iy = fl.y as i32;
+    let iz = fl.z as i32;
+    let f = p - fl;
+    let s = f * f * (Vec3::splat(3.0) - 2.0 * f);
+
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let x00 = lerp(hash3_noise(ix, iy, iz), hash3_noise(ix + 1, iy, iz), s.x);
+    let x10 = lerp(hash3_noise(ix, iy + 1, iz), hash3_noise(ix + 1, iy + 1, iz), s.x);
+    let x01 = lerp(hash3_noise(ix, iy, iz + 1), hash3_noise(ix + 1, iy, iz + 1), s.x);
+    let x11 = lerp(hash3_noise(ix, iy + 1, iz + 1), hash3_noise(ix + 1, iy + 1, iz + 1), s.x);
+    let y0 = lerp(x00, x10, s.y);
+    let y1 = lerp(x01, x11, s.y);
+    lerp(y0, y1, s.z)
+}
+
+pub(crate) fn eval_procedural_color(spec: &ProceduralTextureSpec, world_pos: Vec3) -> [f32; 3] {
+    match spec {
+        ProceduralTextureSpec::Checker {
+            color_a,
+            color_b,
+            scale,
+        } => {
+            let s = (*scale).max(1e-4);
+            let q = (world_pos * s + Vec3::splat(1e-4)).floor();
+            let parity = ((q.x as i32).wrapping_add(q.y as i32).wrapping_add(q.z as i32)) & 1;
+            if parity == 0 {
+                *color_a
+            } else {
+                *color_b
+            }
+        }
+        ProceduralTextureSpec::Noise {
+            color_a,
+            color_b,
+            scale,
+            octaves,
+        } => {
+            let mut freq = (*scale).max(1e-4);
+            let mut amp = 0.5f32;
+            let mut sum = 0.0f32;
+            let mut norm = 0.0f32;
+            for _ in 0..(*octaves).clamp(1, 8) {
+                sum += amp * value_noise_3d(world_pos * freq);
+                norm += amp;
+                freq *= 2.02;
+                amp *= 0.5;
+            }
+            let t = (sum / norm.max(1e-5)).clamp(0.0, 1.0);
+            [
+                color_a[0] + (color_b[0] - color_a[0]) * t,
+                color_a[1] + (color_b[1] - color_a[1]) * t,
+                color_a[2] + (color_b[2] - color_a[2]) * t,
+            ]
+        }
+        ProceduralTextureSpec::Gradient {
+            color_a,
+            color_b,
+            axis,
+        } => {
+            let coord = match axis {
+                AlignAxis::X => world_pos.x,
+                AlignAxis::Y => world_pos.y,
+                AlignAxis::Z => world_pos.z,
+            };
+            let t = (coord + 0.5).clamp(0.0, 1.0);
+            [
+                color_a[0] + (color_b[0] - color_a[0]) * t,
+                color_a[1] + (color_b[1] - color_a[1]) * t,
+                color_a[2] + (color_b[2] - color_a[2]) * t,
+            ]
         }
     }
 }
@@ -152,7 +255,12 @@ pub(crate) fn build_material_table(
                 ior: lm.ior.max(1.0),
                 transmission: lm.transmission.clamp(0.0, 1.0),
                 clearcoat: 0.0,
+                subsurface: 0.0,
+                subsurface_color: None,
+                sheen: 0.0,
+                sheen_tint: [1.0, 1.0, 1.0],
                 texture: lm.base_color_texture.clone().map(Arc::new),
+                procedural: None,
             });
             mat_map.insert(key, idx);
             object_mat_indices[obj.index] = idx;
@@ -171,7 +279,12 @@ fn spec_to_render_mat(spec: &MaterialSpec, texture: Option<Arc<LoadedTexture>>) 
         ior: spec.ior.max(1.0),
         transmission: spec.transmission.clamp(0.0, 1.0),
         clearcoat: spec.clearcoat.clamp(0.0, 1.0),
+        subsurface: spec.subsurface.clamp(0.0, 1.0),
+        subsurface_color: spec.subsurface_color,
+        sheen: spec.sheen.clamp(0.0, 1.0),
+        sheen_tint: spec.sheen_tint,
         texture,
+        procedural: spec.procedural_texture.clone(),
     }
 }
 
@@ -320,36 +433,56 @@ fn eval_pbr_brdf(
     v: Vec3,
     l: Vec3,
     base_color: Vec3,
-    metallic: f32,
-    roughness: f32,
-    clearcoat: f32,
+    mat: &RenderMaterial,
 ) -> Vec3 {
-    let n_dot_l = n.dot(l).max(0.0);
+    let n_dot_l = n.dot(l);
     let n_dot_v = n.dot(v).max(1e-4);
-    if n_dot_l <= 0.0 {
-        return Vec3::ZERO;
+    let metallic = mat.metallic;
+    let roughness = mat.roughness;
+    let clearcoat = mat.clearcoat;
+    let subsurface = mat.subsurface;
+    let sheen = mat.sheen;
+
+    let mut total = Vec3::ZERO;
+    if n_dot_l > 0.0 {
+        let h = (v + l).normalize_or_zero();
+        let n_dot_h = n.dot(h).max(0.0);
+        let v_dot_h = v.dot(h).max(0.0);
+
+        let f0 = Vec3::splat(0.04).lerp(base_color, metallic);
+        let f = fresnel_schlick(v_dot_h, f0);
+        let d = d_ggx(n_dot_h, roughness);
+        let g = g_smith(n_dot_v, n_dot_l, roughness);
+        let spec = (d * g * f) / (4.0 * n_dot_v * n_dot_l).max(1e-4);
+
+        let kd = (Vec3::ONE - f) * (1.0 - metallic);
+        let diff = kd * (1.0 - subsurface * 0.65) * base_color / PI;
+        total += (diff + spec) * n_dot_l;
+
+        if clearcoat > 0.0 {
+            let fc = fresnel_schlick(v_dot_h, Vec3::splat(0.04)).x;
+            let dc = d_ggx(n_dot_h, 0.08);
+            let gc = g_smith(n_dot_v, n_dot_l, 0.08);
+            total += Vec3::splat(clearcoat * (dc * gc * fc) / (4.0 * n_dot_v * n_dot_l).max(1e-4))
+                * n_dot_l;
+        }
+        if sheen > 0.0 {
+            let grazing = (1.0 - n_dot_v).powi(3);
+            total += Vec3::from_array(mat.sheen_tint) * (sheen * grazing / PI) * n_dot_l;
+        }
     }
-    let h = (v + l).normalize_or_zero();
-    let n_dot_h = n.dot(h).max(0.0);
-    let v_dot_h = v.dot(h).max(0.0);
 
-    let f0 = Vec3::splat(0.04).lerp(base_color, metallic);
-    let f = fresnel_schlick(v_dot_h, f0);
-    let d = d_ggx(n_dot_h, roughness);
-    let g = g_smith(n_dot_v, n_dot_l, roughness);
-    let spec = (d * g * f) / (4.0 * n_dot_v * n_dot_l).max(1e-4);
-
-    let kd = (Vec3::ONE - f) * (1.0 - metallic);
-    let diff = kd * base_color / PI;
-
-    let mut total = diff + spec;
-    if clearcoat > 0.0 {
-        let fc = fresnel_schlick(v_dot_h, Vec3::splat(0.04)).x;
-        let dc = d_ggx(n_dot_h, 0.08);
-        let gc = g_smith(n_dot_v, n_dot_l, 0.08);
-        total += Vec3::splat(clearcoat * (dc * gc * fc) / (4.0 * n_dot_v * n_dot_l).max(1e-4));
+    if subsurface > 0.0 {
+        let wrap = 0.5f32;
+        let wrap_nl = ((n_dot_l + wrap) / (1.0 + wrap)).max(0.0);
+        let s_col = mat
+            .subsurface_color
+            .map(Vec3::from_array)
+            .unwrap_or(base_color);
+        total += s_col * (subsurface * 0.65 * wrap_nl / PI);
     }
-    total * n_dot_l
+
+    total
 }
 
 fn eval_direct_lights(
@@ -373,12 +506,11 @@ fn eval_direct_lights(
                 intensity,
             } => {
                 let l_dir = (-Vec3::from_array(*direction)).normalize_or_zero();
-                let n_dot_l = n.dot(l_dir);
-                if n_dot_l > 0.0
+                if (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0)
                     && !bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, 1e5)
                 {
                     let li = Vec3::from_array(*color) * *intensity;
-                    rad += eval_pbr_brdf(n, v, l_dir, base_color, mat.metallic, mat.roughness, mat.clearcoat) * li;
+                    rad += eval_pbr_brdf(n, v, l_dir, base_color, mat) * li;
                 }
             }
             LightSpec::Point {
@@ -391,11 +523,11 @@ fn eval_direct_lights(
                 if dist_sq > 1e-6 {
                     let dist = dist_sq.sqrt();
                     let l_dir = to_l / dist;
-                    if n.dot(l_dir) > 0.0
+                    if (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0)
                         && !bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, dist - 1e-4)
                     {
                         let li = Vec3::from_array(*color) * (*intensity / dist_sq);
-                        rad += eval_pbr_brdf(n, v, l_dir, base_color, mat.metallic, mat.roughness, mat.clearcoat) * li;
+                        rad += eval_pbr_brdf(n, v, l_dir, base_color, mat) * li;
                     }
                 }
             }
@@ -419,11 +551,11 @@ fn eval_direct_lights(
                     let cos_outer = outer_cone_deg.to_radians().cos();
                     let falloff = ((cos_ang - cos_outer) / (cos_inner - cos_outer).max(1e-5)).clamp(0.0, 1.0);
                     if falloff > 0.0
-                        && n.dot(l_dir) > 0.0
+                        && (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0)
                         && !bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, dist - 1e-4)
                     {
                         let li = Vec3::from_array(*color) * ((*intensity * falloff) / dist_sq);
-                        rad += eval_pbr_brdf(n, v, l_dir, base_color, mat.metallic, mat.roughness, mat.clearcoat) * li;
+                        rad += eval_pbr_brdf(n, v, l_dir, base_color, mat) * li;
                     }
                 }
             }
@@ -450,12 +582,12 @@ fn eval_direct_lights(
                     let l_dir = to_l / dist;
                     let cos_l = (-l_dir).dot(normal_l);
                     if cos_l > 0.0
-                        && n.dot(l_dir) > 0.0
+                        && (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0)
                         && !bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, dist - 1e-4)
                     {
                         let area = (*width) * (*height);
                         let li = Vec3::from_array(*color) * (*intensity * area * cos_l / dist_sq);
-                        rad += eval_pbr_brdf(n, v, l_dir, base_color, mat.metallic, mat.roughness, mat.clearcoat) * li;
+                        rad += eval_pbr_brdf(n, v, l_dir, base_color, mat) * li;
                     }
                 }
             }
@@ -463,6 +595,13 @@ fn eval_direct_lights(
     }
 
     rad
+}
+
+struct PrimaryHitSample {
+    albedo: [f32; 3],
+    normal: [f32; 3],
+    depth: f32,
+    object_id: u32,
 }
 
 fn trace_path(
@@ -477,10 +616,16 @@ fn trace_path(
     indirect_clamp: f32,
     fast_raster: bool,
     rng: &mut Rng,
-) -> [f32; 4] {
+) -> ([f32; 4], PrimaryHitSample) {
     let mut throughput = Vec3::ONE;
     let mut radiance = Vec3::ZERO;
     let mut primary_alpha = 1.0f32;
+    let mut gbuf = PrimaryHitSample {
+        albedo: [0.0, 0.0, 0.0],
+        normal: [0.0, 0.0, 0.0],
+        depth: scene.camera.far,
+        object_id: u32::MAX,
+    };
 
     let bounces = if fast_raster { 1 } else { max_bounces.max(1) };
 
@@ -492,6 +637,8 @@ fn trace_path(
             let (env_rgb, env_a) = eval_environment(&scene.environment, env_map, ray_dir);
             if bounce == 0 {
                 primary_alpha = env_a;
+                gbuf.albedo = env_rgb;
+                gbuf.object_id = u32::MAX;
             }
             let contrib = throughput * Vec3::from_array(env_rgb);
             radiance += clamp_contrib(contrib, bounce, indirect_clamp);
@@ -509,11 +656,19 @@ fn trace_path(
 
         let mat_idx = obj_mats.get(hit.object_idx as usize).copied().unwrap_or(0) as usize;
         let mat = materials.get(mat_idx).unwrap_or(&materials[0]);
-        let (albedo_arr, alpha) = mat.sample_albedo(hit.uv);
+        let (mut albedo_arr, alpha) = mat.sample_albedo(hit.uv);
+        if let Some(proc_spec) = &mat.procedural {
+            let pc = eval_procedural_color(proc_spec, hit_pos);
+            albedo_arr = [albedo_arr[0] * pc[0], albedo_arr[1] * pc[1], albedo_arr[2] * pc[2]];
+        }
         let albedo = Vec3::from_array(albedo_arr);
 
         if bounce == 0 {
             primary_alpha = alpha;
+            gbuf.albedo = albedo_arr;
+            gbuf.normal = shading_n.to_array();
+            gbuf.depth = hit.t;
+            gbuf.object_id = hit.object_idx;
         }
 
         // Emissive contribution
@@ -611,7 +766,7 @@ fn trace_path(
     }
 
     let c = sanitize_rgb(radiance.to_array());
-    [c[0], c[1], c[2], primary_alpha]
+    ([c[0], c[1], c[2], primary_alpha], gbuf)
 }
 
 #[inline]
@@ -636,6 +791,7 @@ pub fn render_cpu(
     max_bounces: u32,
     seed: u64,
     indirect_clamp: f32,
+    with_gbuffer: bool,
     cache: Option<&mut SessionAssetCache>,
 ) -> Result<HdrFrameBuffer, RenderError> {
     let width = scene.width;
@@ -663,7 +819,14 @@ pub fn render_cpu(
         .flat_map(|ty| (0..tiles_x).map(move |tx| (tx, ty)))
         .collect();
 
-    let tile_outputs: Vec<(u32, u32, Vec<[f32; 4]>)> = tile_coords
+    struct TileOut {
+        tx: u32,
+        ty: u32,
+        rgba: Vec<[f32; 4]>,
+        gbuf: Vec<PrimaryHitSample>,
+    }
+
+    let tile_outputs: Vec<TileOut> = tile_coords
         .into_par_iter()
         .map(|(tx, ty)| {
             let x0 = tx * TILE;
@@ -673,10 +836,16 @@ pub fn render_cpu(
             let tw = x1 - x0;
             let th = y1 - y0;
             let mut tile_px = Vec::with_capacity((tw * th) as usize);
+            let mut tile_gbuf = if with_gbuffer {
+                Vec::with_capacity((tw * th) as usize)
+            } else {
+                Vec::new()
+            };
 
             for y in y0..y1 {
                 for x in x0..x1 {
                     let mut sum = [0.0f32; 4];
+                    let mut first_gbuf = None;
                     for s in 0..spp {
                         let mut rng = Rng::from_pixel(seed, x, y, s);
                         let (jx, jy) = if spp > 1 {
@@ -690,7 +859,7 @@ pub fn render_cpu(
                             + right * (u * tan_half_fov * aspect)
                             + up * (v * tan_half_fov))
                             .normalize();
-                        let sample_col = trace_path(
+                        let (sample_col, ghit) = trace_path(
                             cam_pos,
                             dir,
                             scene,
@@ -703,6 +872,9 @@ pub fn render_cpu(
                             fast_raster,
                             &mut rng,
                         );
+                        if first_gbuf.is_none() {
+                            first_gbuf = Some(ghit);
+                        }
                         sum[0] += sample_col[0];
                         sum[1] += sample_col[1];
                         sum[2] += sample_col[2];
@@ -710,32 +882,62 @@ pub fn render_cpu(
                     }
                     let inv = 1.0 / spp as f32;
                     tile_px.push([sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv]);
+                    if with_gbuffer {
+                        tile_gbuf.push(first_gbuf.unwrap());
+                    }
                 }
             }
-            (tx, ty, tile_px)
+            TileOut {
+                tx,
+                ty,
+                rgba: tile_px,
+                gbuf: tile_gbuf,
+            }
         })
         .collect();
 
-    let mut rgba = vec![[0.0f32; 4]; (width * height) as usize];
-    for (tx, ty, tile_px) in tile_outputs {
-        let x0 = tx * TILE;
-        let y0 = ty * TILE;
-        let tw = ((tx + 1) * TILE).min(width) - x0;
-        let th = ((ty + 1) * TILE).min(height) - y0;
+    let total_px = (width * height) as usize;
+    let mut rgba = vec![[0.0f32; 4]; total_px];
+    let mut g_albedo = if with_gbuffer { Some(vec![[0.0f32; 3]; total_px]) } else { None };
+    let mut g_normal = if with_gbuffer { Some(vec![[0.0f32; 3]; total_px]) } else { None };
+    let mut g_depth = if with_gbuffer { Some(vec![0.0f32; total_px]) } else { None };
+    let mut g_obj = if with_gbuffer { Some(vec![u32::MAX; total_px]) } else { None };
+
+    for t in tile_outputs {
+        let x0 = t.tx * TILE;
+        let y0 = t.ty * TILE;
+        let tw = ((t.tx + 1) * TILE).min(width) - x0;
+        let th = ((t.ty + 1) * TILE).min(height) - y0;
         for dy in 0..th {
             let src_start = (dy * tw) as usize;
             let dst_start = ((y0 + dy) * width + x0) as usize;
             rgba[dst_start..dst_start + tw as usize]
-                .copy_from_slice(&tile_px[src_start..src_start + tw as usize]);
+                .copy_from_slice(&t.rgba[src_start..src_start + tw as usize]);
+            if with_gbuffer {
+                let alb = g_albedo.as_mut().unwrap();
+                let nrm = g_normal.as_mut().unwrap();
+                let dep = g_depth.as_mut().unwrap();
+                let oid = g_obj.as_mut().unwrap();
+                for dx in 0..tw as usize {
+                    let g = &t.gbuf[src_start + dx];
+                    alb[dst_start + dx] = g.albedo;
+                    nrm[dst_start + dx] = g.normal;
+                    dep[dst_start + dx] = g.depth;
+                    oid[dst_start + dx] = g.object_id;
+                }
+            }
         }
     }
 
-    // Also keep Mat3 referenced cleanly (used if needed later)
     let _ = Mat3::IDENTITY;
 
     Ok(HdrFrameBuffer {
         width,
         height,
         rgba,
+        albedo: g_albedo,
+        normal: g_normal,
+        depth: g_depth,
+        object_ids: g_obj,
     })
 }

@@ -1,4 +1,4 @@
-use crate::scene::{RenderStillOptions, SceneDocument, UpAxis};
+use crate::scene::{RenderBackend, RenderStillOptions, SceneDocument, UpAxis};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -10,6 +10,18 @@ fn default_ray_grid_w() -> u32 {
 }
 
 fn default_ray_grid_h() -> u32 {
+    90
+}
+
+fn default_lighting_samples() -> u32 {
+    4
+}
+
+fn default_lighting_w() -> u32 {
+    160
+}
+
+fn default_lighting_h() -> u32 {
     90
 }
 
@@ -51,6 +63,17 @@ pub enum RuntimeCommand {
         ray_grid_width: u32,
         #[serde(default = "default_ray_grid_h")]
         ray_grid_height: u32,
+    },
+    InspectLighting {
+        scene: SceneDocument,
+        #[serde(default = "default_lighting_samples")]
+        samples: u32,
+        #[serde(default = "default_lighting_w")]
+        width: u32,
+        #[serde(default = "default_lighting_h")]
+        height: u32,
+        #[serde(default)]
+        backend: RenderBackend,
     },
     RenderStill {
         scene: SceneDocument,

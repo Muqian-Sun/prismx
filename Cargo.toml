@@ -31,7 +31,8 @@ thiserror = "2.0.20"
 rayon = "1.12.0"
 glam = { version = "0.34.4", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
-obvhs = { version = "0.4.0", features = ["parallel"] }
+obvhs = { version = "0.4.0", features = ["parallel", "small_bvh2_node"] }
+palette = { version = "0.7.7", default-features = false, features = ["std"] }
 parry3d = "0.31.1"
 wgpu = "31.0.1"
 pollster = "1.0.3"

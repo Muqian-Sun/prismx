@@ -20,6 +20,9 @@ struct ObjectData {
     base_color: vec4<f32>,
     pbr_params: vec4<f32>,        // x = metallic, y = roughness, z = clearcoat, w = transmission
     emissive: vec4<f32>,
+    proc_params0: vec4<f32>,      // x = kind, y = scale, z = octaves, w = axis
+    proc_a: vec4<f32>,
+    proc_b: vec4<f32>,
 };
 
 struct GpuLight {
@@ -187,11 +190,62 @@ fn eval_pbr_brdf(
     return total * n_dot_l;
 }
 
+fn hash3_r(p: vec3<i32>) -> f32 {
+    let n = p.x * 15731 + p.y * 789221 + p.z * 1376312589;
+    let u_n = bitcast<u32>(n);
+    var m = (u_n ^ (u_n >> 13u)) * 1274126177u;
+    m = m ^ (m >> 16u);
+    return f32(m & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+fn value_noise_r(p: vec3<f32>) -> f32 {
+    let fl = floor(p);
+    let ip = vec3<i32>(i32(fl.x), i32(fl.y), i32(fl.z));
+    let f = p - fl;
+    let s = f * f * (vec3<f32>(3.0) - 2.0 * f);
+    let x00 = mix(hash3_r(ip + vec3<i32>(0, 0, 0)), hash3_r(ip + vec3<i32>(1, 0, 0)), s.x);
+    let x10 = mix(hash3_r(ip + vec3<i32>(0, 1, 0)), hash3_r(ip + vec3<i32>(1, 1, 0)), s.x);
+    let x01 = mix(hash3_r(ip + vec3<i32>(0, 0, 1)), hash3_r(ip + vec3<i32>(1, 0, 1)), s.x);
+    let x11 = mix(hash3_r(ip + vec3<i32>(0, 1, 1)), hash3_r(ip + vec3<i32>(1, 1, 1)), s.x);
+    return mix(mix(x00, x10, s.y), mix(x01, x11, s.y), s.z);
+}
+
+fn eval_proc_color(obj: ObjectData, wp: vec3<f32>) -> vec3<f32> {
+    let kind = i32(obj.proc_params0.x + 0.5);
+    let sc = max(obj.proc_params0.y, 1e-4);
+    if (kind == 1) {
+        let q = floor(wp * sc + vec3<f32>(1e-4));
+        let parity = (i32(q.x) + i32(q.y) + i32(q.z)) & 1;
+        return select(obj.proc_b.rgb, obj.proc_a.rgb, parity == 0);
+    } else if (kind == 2) {
+        let octs = clamp(i32(obj.proc_params0.z + 0.5), 1, 8);
+        var amp = 0.5;
+        var freq = sc;
+        var sum = 0.0;
+        var norm = 0.0;
+        for (var o = 0; o < octs; o = o + 1) {
+            sum += amp * value_noise_r(wp * freq);
+            norm += amp;
+            freq *= 2.02;
+            amp *= 0.5;
+        }
+        return mix(obj.proc_a.rgb, obj.proc_b.rgb, clamp(sum / max(norm, 1e-5), 0.0, 1.0));
+    } else if (kind == 3) {
+        let axis = i32(obj.proc_params0.w + 0.5);
+        var coord = wp.y;
+        if (axis == 0) { coord = wp.x; }
+        else if (axis == 2) { coord = wp.z; }
+        return mix(obj.proc_a.rgb, obj.proc_b.rgb, clamp(coord + 0.5, 0.0, 1.0));
+    }
+    return vec3<f32>(1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let obj = objects[in.obj_idx];
     let tex_sample = textureSample(base_tex, base_sampler, in.uv);
-    let albedo = obj.base_color.rgb * tex_sample.rgb;
+    let proc_mul = eval_proc_color(obj, in.world_pos);
+    let albedo = obj.base_color.rgb * tex_sample.rgb * proc_mul;
     let alpha = obj.base_color.a * tex_sample.a;
     let metallic = obj.pbr_params.x;
     let roughness = clamp(obj.pbr_params.y, 0.04, 1.0);

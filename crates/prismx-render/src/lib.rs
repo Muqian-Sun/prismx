@@ -1,9 +1,12 @@
 pub mod cpu_pathtrace;
+pub mod denoise;
+pub mod gpu_pathtrace;
 pub mod gpu_raster;
 pub mod probe;
 pub mod tonemap;
 
 pub use cpu_pathtrace::HdrFrameBuffer;
+pub use denoise::denoise_a_trous;
 pub use gpu_raster::GpuContext;
 pub use probe::{
     probe_host, resolve_execution_backend, AdapterSummary, HostProbeReport, RenderError,
@@ -31,6 +34,29 @@ pub fn render_hdr_frame(
     cached_gpu: Option<&mut Option<GpuContext>>,
     cached_probe: Option<&HostProbeReport>,
 ) -> Result<RenderedFrame, RenderError> {
+    render_hdr_frame_with_options(scene, objects, options, false, cache, cached_gpu, cached_probe)
+}
+
+pub fn render_hdr_frame_with_gbuffer(
+    scene: &SceneDocument,
+    objects: &[ResolvedObject],
+    options: &RenderStillOptions,
+    cache: Option<&mut SessionAssetCache>,
+    cached_gpu: Option<&mut Option<GpuContext>>,
+    cached_probe: Option<&HostProbeReport>,
+) -> Result<RenderedFrame, RenderError> {
+    render_hdr_frame_with_options(scene, objects, options, true, cache, cached_gpu, cached_probe)
+}
+
+fn render_hdr_frame_with_options(
+    scene: &SceneDocument,
+    objects: &[ResolvedObject],
+    options: &RenderStillOptions,
+    force_gbuffer: bool,
+    cache: Option<&mut SessionAssetCache>,
+    cached_gpu: Option<&mut Option<GpuContext>>,
+    cached_probe: Option<&HostProbeReport>,
+) -> Result<RenderedFrame, RenderError> {
     let t0 = Instant::now();
     let owned_probe;
     let probe = match cached_probe {
@@ -42,6 +68,7 @@ pub fn render_hdr_frame(
     };
 
     let resolved_backend = resolve_execution_backend(options.backend, probe)?;
+    let need_gbuffer = force_gbuffer || (options.denoise && matches!(options.engine, RenderEngine::PathTrace));
 
     match (options.engine, resolved_backend) {
         (RenderEngine::Raster, ResolvedBackend::Gpu) => {
@@ -68,12 +95,43 @@ pub fn render_hdr_frame(
             })
         }
         (RenderEngine::PathTrace, ResolvedBackend::Gpu) => {
-            Err(RenderError::GpuUnavailable(
-                "GPU compute path tracer arrives in M1; M0 supports backend='gpu' for engine='raster', or backend='auto'/'cpu' for engine='path_trace'".into(),
-            ))
+            let ctx_slot;
+            let gpu = match cached_gpu {
+                Some(slot) => {
+                    if slot.is_none() {
+                        *slot = Some(GpuContext::init()?);
+                    }
+                    slot.as_ref().unwrap()
+                }
+                None => {
+                    ctx_slot = GpuContext::init()?;
+                    &ctx_slot
+                }
+            };
+            let mut hdr = gpu_pathtrace::render_gpu_pathtrace(
+                gpu,
+                scene,
+                objects,
+                options.samples,
+                options.max_bounces,
+                options.seed,
+                options.indirect_clamp,
+                need_gbuffer,
+                cache,
+            )?;
+            if options.denoise {
+                denoise_a_trous(&mut hdr, options.denoise_iterations);
+            }
+            Ok(RenderedFrame {
+                hdr,
+                engine_used: RenderEngine::PathTrace,
+                backend_used: gpu.backend_name.clone(),
+                gpu_device: Some(gpu.adapter_name.clone()),
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            })
         }
         (engine, ResolvedBackend::Cpu) => {
-            let hdr = cpu_pathtrace::render_cpu(
+            let mut hdr = cpu_pathtrace::render_cpu(
                 scene,
                 objects,
                 engine,
@@ -81,8 +139,12 @@ pub fn render_hdr_frame(
                 options.max_bounces,
                 options.seed,
                 options.indirect_clamp,
+                need_gbuffer,
                 cache,
             )?;
+            if options.denoise && matches!(engine, RenderEngine::PathTrace) {
+                denoise_a_trous(&mut hdr, options.denoise_iterations);
+            }
             Ok(RenderedFrame {
                 hdr,
                 engine_used: engine,
@@ -294,6 +356,8 @@ mod tests {
             max_bounces: 5,
             seed: 42,
             indirect_clamp: 10.0,
+            denoise: true,
+            denoise_iterations: 2,
             tone_mapper: ToneMapper::AgX,
             format: OutputFormat::Exr,
             output_path: dir.path().join("pt.exr").to_string_lossy().into_owned(),
@@ -313,7 +377,7 @@ mod tests {
         write_png(&pt_png, pt_res.hdr.width, pt_res.hdr.height, hdr_to_rgba8(&pt_res.hdr.rgba, ToneMapper::AgX)).unwrap();
         assert!(pt_png.is_file());
 
-        // 2. Hardware GPU Raster track (if GPU present on this machine/runner)
+        // 2. Hardware GPU Raster + GPU Compute PathTrace (if GPU present on this machine/runner)
         if probe.gpu_available {
             let raster_opts = RenderStillOptions {
                 engine: RenderEngine::Raster,
@@ -322,6 +386,8 @@ mod tests {
                 max_bounces: 1,
                 seed: 0,
                 indirect_clamp: 10.0,
+                denoise: false,
+                denoise_iterations: 3,
                 tone_mapper: ToneMapper::AgX,
                 format: OutputFormat::Png,
                 output_path: dir.path().join("gpu.png").to_string_lossy().into_owned(),
@@ -329,11 +395,32 @@ mod tests {
             let gpu_res = render_hdr_frame(&scene, &resolved, &raster_opts, None, None, Some(&probe)).unwrap();
             assert_eq!(gpu_res.backend_used, probe.gpu_backend.clone().unwrap());
             let rgba8 = hdr_to_rgba8(&gpu_res.hdr.rgba, ToneMapper::AgX);
-            // Verify non-uniform, non-blank image
             let distinct_colors: std::collections::HashSet<[u8; 3]> =
                 rgba8.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();
             assert!(distinct_colors.len() > 200, "GPU raster appears blank: distinct={}", distinct_colors.len());
             write_png(&raster_opts.output_path, gpu_res.hdr.width, gpu_res.hdr.height, rgba8).unwrap();
+
+            let gpu_pt_opts = RenderStillOptions {
+                engine: RenderEngine::PathTrace,
+                backend: RenderBackend::Gpu,
+                samples: 12,
+                max_bounces: 5,
+                seed: 7,
+                indirect_clamp: 10.0,
+                denoise: true,
+                denoise_iterations: 3,
+                tone_mapper: ToneMapper::AgX,
+                format: OutputFormat::Png,
+                output_path: dir.path().join("gpu_pt.png").to_string_lossy().into_owned(),
+            };
+            let gpu_pt_res = render_hdr_frame(&scene, &resolved, &gpu_pt_opts, None, None, Some(&probe)).unwrap();
+            assert_eq!(gpu_pt_res.backend_used, probe.gpu_backend.clone().unwrap());
+            assert!(gpu_pt_res.hdr.rgba.iter().all(|px| px.iter().all(|v| v.is_finite())));
+            let pt_rgba8 = hdr_to_rgba8(&gpu_pt_res.hdr.rgba, ToneMapper::AgX);
+            let pt_distinct: std::collections::HashSet<[u8; 3]> =
+                pt_rgba8.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();
+            assert!(pt_distinct.len() > 200, "GPU PathTrace appears blank: distinct={}", pt_distinct.len());
+            write_png(&gpu_pt_opts.output_path, gpu_pt_res.hdr.width, gpu_pt_res.hdr.height, pt_rgba8).unwrap();
         }
     }
 }

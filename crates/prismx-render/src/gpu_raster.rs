@@ -1,10 +1,11 @@
 use crate::cpu_pathtrace::{build_material_table, resolve_scene_env, HdrFrameBuffer};
+use crate::gpu_pathtrace::PathtracePipelines;
 use crate::probe::RenderError;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
 use half::f16;
 use prismx_geom::{EnvMap, ResolvedObject, SessionAssetCache};
-use prismx_ir::{EnvironmentSpec, LightSpec, SceneDocument};
+use prismx_ir::{AlignAxis, EnvironmentSpec, LightSpec, ProceduralTextureSpec, SceneDocument};
 use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -43,11 +44,14 @@ struct ObjectDataGpu {
     base_color: [f32; 4],
     pbr_params: [f32; 4],
     emissive: [f32; 4],
+    proc_params0: [f32; 4], // x = proc_kind, y = proc_scale, z = octaves, w = axis
+    proc_a: [f32; 4],
+    proc_b: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct GpuLight {
+pub(crate) struct GpuLight {
     pos_or_dir: [f32; 4],
     target_or_extra: [f32; 4],
     color_intensity: [f32; 4],
@@ -57,16 +61,17 @@ struct GpuLight {
 pub struct GpuContext {
     pub adapter_name: String,
     pub backend_name: String,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
     globals_bgl: wgpu::BindGroupLayout,
     env_shadow_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     main_pipeline: wgpu::RenderPipeline,
+    pub(crate) pathtrace: PathtracePipelines,
     fallback_tex_bg: wgpu::BindGroup,
-    linear_sampler: wgpu::Sampler,
+    pub(crate) linear_sampler: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
 }
 
@@ -401,6 +406,8 @@ impl GpuContext {
             ],
         });
 
+        let pathtrace = PathtracePipelines::new(&device);
+
         Ok(Self {
             adapter_name,
             backend_name,
@@ -412,6 +419,7 @@ impl GpuContext {
             shadow_pipeline,
             sky_pipeline,
             main_pipeline,
+            pathtrace,
             fallback_tex_bg,
             linear_sampler,
             shadow_sampler,
@@ -470,54 +478,8 @@ impl GpuContext {
         let view_proj = proj * view;
         let inv_view_proj = view_proj.inverse();
 
-        let (env_kind, env_solid, env_zenith, env_horizon, env_ground, env_intensity, env_rot) =
-            match &scene.environment {
-                EnvironmentSpec::Solid { color } => (
-                    0.0,
-                    [color[0], color[1], color[2], 0.0],
-                    [0.0; 4],
-                    [0.0; 4],
-                    [0.0, 0.0, 0.0, 1.0],
-                    1.0,
-                    0.0,
-                ),
-                EnvironmentSpec::Transparent => (
-                    1.0,
-                    [0.0, 0.0, 0.0, 1.0],
-                    [0.0; 4],
-                    [0.0; 4],
-                    [0.0, 0.0, 0.0, 1.0],
-                    1.0,
-                    0.0,
-                ),
-                EnvironmentSpec::Gradient {
-                    zenith,
-                    horizon,
-                    ground,
-                } => (
-                    2.0,
-                    [0.0, 0.0, 0.0, 2.0],
-                    [zenith[0], zenith[1], zenith[2], 1.0],
-                    [horizon[0], horizon[1], horizon[2], 1.0],
-                    [ground[0], ground[1], ground[2], 1.0],
-                    1.0,
-                    0.0,
-                ),
-                EnvironmentSpec::Hdri {
-                    intensity,
-                    rotation_deg,
-                    ..
-                } => (
-                    3.0,
-                    [0.0, 0.0, 0.0, 3.0],
-                    [0.0; 4],
-                    [0.0; 4],
-                    [0.0, 0.0, 0.0, *intensity],
-                    *intensity,
-                    rotation_deg.to_radians(),
-                ),
-            };
-        let _ = (env_kind, env_intensity);
+        let (env_solid, env_zenith, env_horizon, env_ground, env_rot) =
+            env_uniform_values(&scene.environment);
 
         let globals = GlobalsUniform {
             view_proj: view_proj.to_cols_array_2d(),
@@ -563,6 +525,20 @@ impl GpuContext {
             let mat = materials.get(mat_idx).unwrap_or(&materials[0]);
             let normal_mat = Mat3::from_mat4(obj.model_matrix).inverse().transpose();
 
+            let (proc_kind, proc_scale, octs, axis, pa, pb) = match &mat.procedural {
+                Some(ProceduralTextureSpec::Checker { color_a, color_b, scale }) => {
+                    (1.0, *scale, 1.0, 1.0, [color_a[0], color_a[1], color_a[2], 0.0], [color_b[0], color_b[1], color_b[2], 0.0])
+                }
+                Some(ProceduralTextureSpec::Noise { color_a, color_b, scale, octaves }) => {
+                    (2.0, *scale, *octaves as f32, 1.0, [color_a[0], color_a[1], color_a[2], 0.0], [color_b[0], color_b[1], color_b[2], 0.0])
+                }
+                Some(ProceduralTextureSpec::Gradient { color_a, color_b, axis }) => {
+                    let ax = match axis { AlignAxis::X => 0.0, AlignAxis::Y => 1.0, AlignAxis::Z => 2.0 };
+                    (3.0, 1.0, 1.0, ax, [color_a[0], color_a[1], color_a[2], 0.0], [color_b[0], color_b[1], color_b[2], 0.0])
+                }
+                None => (0.0, 1.0, 1.0, 1.0, [0.0; 4], [0.0; 4]),
+            };
+
             let obj_gpu = ObjectDataGpu {
                 model: obj.model_matrix.to_cols_array_2d(),
                 normal_mat_0: [normal_mat.x_axis.x, normal_mat.x_axis.y, normal_mat.x_axis.z, 0.0],
@@ -571,6 +547,9 @@ impl GpuContext {
                 base_color: mat.base_color,
                 pbr_params: [mat.metallic, mat.roughness, mat.clearcoat, mat.transmission],
                 emissive: [mat.emissive[0], mat.emissive[1], mat.emissive[2], 0.0],
+                proc_params0: [proc_kind, proc_scale, octs, axis],
+                proc_a: pa,
+                proc_b: pb,
             };
             let inst_idx = gpu_objects.len() as u32;
             gpu_objects.push(obj_gpu);
@@ -676,66 +655,7 @@ impl GpuContext {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-        let mut gpu_lights: Vec<GpuLight> = scene
-            .lights
-            .iter()
-            .map(|l| match l {
-                LightSpec::Directional {
-                    direction,
-                    color,
-                    intensity,
-                } => GpuLight {
-                    pos_or_dir: [direction[0], direction[1], direction[2], 0.0],
-                    target_or_extra: [0.0; 4],
-                    color_intensity: [color[0], color[1], color[2], *intensity],
-                    cone_params: [0.0; 4],
-                },
-                LightSpec::Point {
-                    position,
-                    color,
-                    intensity,
-                } => GpuLight {
-                    pos_or_dir: [position[0], position[1], position[2], 1.0],
-                    target_or_extra: [0.0; 4],
-                    color_intensity: [color[0], color[1], color[2], *intensity],
-                    cone_params: [0.0; 4],
-                },
-                LightSpec::Spot {
-                    position,
-                    target,
-                    color,
-                    intensity,
-                    inner_cone_deg,
-                    outer_cone_deg,
-                } => GpuLight {
-                    pos_or_dir: [position[0], position[1], position[2], 2.0],
-                    target_or_extra: [target[0], target[1], target[2], 0.0],
-                    color_intensity: [color[0], color[1], color[2], *intensity],
-                    cone_params: [
-                        inner_cone_deg.to_radians().cos(),
-                        outer_cone_deg.to_radians().cos(),
-                        0.0,
-                        0.0,
-                    ],
-                },
-                LightSpec::Area {
-                    position,
-                    target,
-                    width,
-                    height,
-                    color,
-                    intensity,
-                } => GpuLight {
-                    pos_or_dir: [position[0], position[1], position[2], 3.0],
-                    target_or_extra: [target[0], target[1], target[2], 0.0],
-                    color_intensity: [color[0], color[1], color[2], *intensity],
-                    cone_params: [0.0, 0.0, *width, *height],
-                },
-            })
-            .collect();
-        if gpu_lights.is_empty() {
-            gpu_lights.push(GpuLight::zeroed());
-        }
+        let (gpu_lights, _) = pack_gpu_lights(&scene.lights);
         let lights_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -993,11 +913,122 @@ impl GpuContext {
             width,
             height,
             rgba,
+            albedo: None,
+            normal: None,
+            depth: None,
+            object_ids: None,
         })
     }
 }
 
-fn upload_env_texture(
+pub(crate) fn env_uniform_values(
+    env: &EnvironmentSpec,
+) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], f32) {
+    match env {
+        EnvironmentSpec::Solid { color } => (
+            [color[0], color[1], color[2], 0.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0, 0.0, 0.0, 1.0],
+            0.0,
+        ),
+        EnvironmentSpec::Transparent => (
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0, 0.0, 0.0, 1.0],
+            0.0,
+        ),
+        EnvironmentSpec::Gradient {
+            zenith,
+            horizon,
+            ground,
+        } => (
+            [0.0, 0.0, 0.0, 2.0],
+            [zenith[0], zenith[1], zenith[2], 1.0],
+            [horizon[0], horizon[1], horizon[2], 1.0],
+            [ground[0], ground[1], ground[2], 1.0],
+            0.0,
+        ),
+        EnvironmentSpec::Hdri {
+            intensity,
+            rotation_deg,
+            ..
+        } => (
+            [0.0, 0.0, 0.0, 3.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0, 0.0, 0.0, *intensity],
+            rotation_deg.to_radians(),
+        ),
+    }
+}
+
+pub(crate) fn pack_gpu_lights(lights: &[LightSpec]) -> (Vec<GpuLight>, u32) {
+    let count = lights.len() as u32;
+    let mut out: Vec<GpuLight> = lights
+        .iter()
+        .map(|l| match l {
+            LightSpec::Directional {
+                direction,
+                color,
+                intensity,
+            } => GpuLight {
+                pos_or_dir: [direction[0], direction[1], direction[2], 0.0],
+                target_or_extra: [0.0; 4],
+                color_intensity: [color[0], color[1], color[2], *intensity],
+                cone_params: [0.0; 4],
+            },
+            LightSpec::Point {
+                position,
+                color,
+                intensity,
+            } => GpuLight {
+                pos_or_dir: [position[0], position[1], position[2], 1.0],
+                target_or_extra: [0.0; 4],
+                color_intensity: [color[0], color[1], color[2], *intensity],
+                cone_params: [0.0; 4],
+            },
+            LightSpec::Spot {
+                position,
+                target,
+                color,
+                intensity,
+                inner_cone_deg,
+                outer_cone_deg,
+            } => GpuLight {
+                pos_or_dir: [position[0], position[1], position[2], 2.0],
+                target_or_extra: [target[0], target[1], target[2], 0.0],
+                color_intensity: [color[0], color[1], color[2], *intensity],
+                cone_params: [
+                    inner_cone_deg.to_radians().cos(),
+                    outer_cone_deg.to_radians().cos(),
+                    0.0,
+                    0.0,
+                ],
+            },
+            LightSpec::Area {
+                position,
+                target,
+                width,
+                height,
+                color,
+                intensity,
+            } => GpuLight {
+                pos_or_dir: [position[0], position[1], position[2], 3.0],
+                target_or_extra: [target[0], target[1], target[2], 0.0],
+                color_intensity: [color[0], color[1], color[2], *intensity],
+                cone_params: [0.0, 0.0, *width, *height],
+            },
+        })
+        .collect();
+    if out.is_empty() {
+        out.push(GpuLight::zeroed());
+    }
+    (out, count)
+}
+
+pub(crate) fn upload_env_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     env_map: Option<&EnvMap>,

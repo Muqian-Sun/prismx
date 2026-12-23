@@ -17,8 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS (Apple Silicon Metal + CPU)
-            os: macos-15
+          - name: macOS (x64 Metal + CPU)
+            os: macos-15-intel
           - name: Linux Headless (Pure CPU / Vulkan)
             os: ubuntu-24.04
           - name: Windows (MSVC DX12/Vulkan + CPU)

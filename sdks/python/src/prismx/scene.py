@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -12,7 +13,9 @@ from .types import (
     AssetInspectReport,
     FramingReport,
     HostProbeReport,
+    LightingReport,
     OutputFormat,
+    ProceduralTextureSpec,
     RenderBackend,
     RenderEngine,
     RenderStillResult,
@@ -138,7 +141,12 @@ class Scene:
         ior: float = 1.5,
         transmission: float = 0.0,
         clearcoat: float = 0.0,
+        subsurface: float = 0.0,
+        subsurface_color: Sequence[float] | None = None,
+        sheen: float = 0.0,
+        sheen_tint: Sequence[float] = (1.0, 1.0, 1.0),
         base_color_texture: str | Path | None = None,
+        procedural_texture: ProceduralTextureSpec | None = None,
     ) -> Scene:
         rgba = [float(v) for v in base_color]
         if len(rgba) == 3:
@@ -151,7 +159,12 @@ class Scene:
             "ior": float(ior),
             "transmission": float(transmission),
             "clearcoat": float(clearcoat),
+            "subsurface": float(subsurface),
+            "subsurface_color": [float(v) for v in subsurface_color] if subsurface_color is not None else None,
+            "sheen": float(sheen),
+            "sheen_tint": [float(v) for v in sheen_tint],
             "base_color_texture": str(Path(base_color_texture)) if base_color_texture else None,
+            "procedural_texture": dict(procedural_texture) if procedural_texture is not None else None,
         }
         return self
 
@@ -232,6 +245,108 @@ class Scene:
                 "color": [float(v) for v in color],
                 "intensity": float(intensity),
             }
+        )
+        return self
+
+    @staticmethod
+    def _polar_pos(target: Sequence[float], distance: float, azimuth_deg: float, elevation_deg: float) -> list[float]:
+        az = math.radians(azimuth_deg)
+        el = math.radians(elevation_deg)
+        tx, ty, tz = float(target[0]), float(target[1]), float(target[2])
+        cos_el = math.cos(el)
+        return [
+            tx + distance * math.sin(az) * cos_el,
+            ty + distance * math.sin(el),
+            tz + distance * math.cos(az) * cos_el,
+        ]
+
+    def add_three_point_lighting(
+        self,
+        *,
+        target: Sequence[float] = (0.0, 0.5, 0.0),
+        distance: float = 4.0,
+        key_intensity: float = 22.0,
+        fill_ratio: float = 0.35,
+        rim_ratio: float = 0.65,
+        warm_key_color: Sequence[float] = (1.0, 0.96, 0.90),
+        cool_fill_color: Sequence[float] = (0.75, 0.86, 1.0),
+        rim_color: Sequence[float] = (0.95, 0.98, 1.0),
+        rig_azimuth_deg: float = 0.0,
+    ) -> Scene:
+        d = max(float(distance), 0.25)
+        tgt = [float(v) for v in target]
+        key_scale = 0.45
+        fill_scale = 0.60
+        rim_scale = 0.35
+        # Key light (warm softbox 40 deg off-axis, 38 deg elevation)
+        self.add_area_light(
+            position=self._polar_pos(tgt, d, 40.0 + rig_azimuth_deg, 38.0),
+            target=tgt,
+            width=key_scale * d,
+            height=key_scale * d,
+            color=warm_key_color,
+            intensity=float(key_intensity),
+        )
+        # Fill light (cool softbox opposite key)
+        fill_intensity = float(key_intensity) * float(fill_ratio) * (key_scale / fill_scale) ** 2
+        self.add_area_light(
+            position=self._polar_pos(tgt, d, -48.0 + rig_azimuth_deg, 18.0),
+            target=tgt,
+            width=fill_scale * d,
+            height=fill_scale * d,
+            color=cool_fill_color,
+            intensity=fill_intensity,
+        )
+        # Rim/back light for subject-background separation
+        rim_intensity = float(key_intensity) * float(rim_ratio) * (key_scale / rim_scale) ** 2
+        self.add_area_light(
+            position=self._polar_pos(tgt, d, 155.0 + rig_azimuth_deg, 45.0),
+            target=tgt,
+            width=rim_scale * d,
+            height=rim_scale * d,
+            color=rim_color,
+            intensity=rim_intensity,
+        )
+        return self
+
+    def add_studio_softbox_lighting(
+        self,
+        *,
+        target: Sequence[float] = (0.0, 0.5, 0.0),
+        distance: float = 3.5,
+        intensity: float = 18.0,
+        overhead_ratio: float = 0.6,
+        side_fill_ratio: float = 0.45,
+        color: Sequence[float] = (1.0, 0.99, 0.97),
+    ) -> Scene:
+        d = max(float(distance), 0.25)
+        tgt = [float(v) for v in target]
+        # Primary left studio softbox
+        self.add_area_light(
+            position=self._polar_pos(tgt, d, -55.0, 28.0),
+            target=tgt,
+            width=0.65 * d,
+            height=0.65 * d,
+            color=color,
+            intensity=float(intensity),
+        )
+        # Secondary right side fill softbox
+        self.add_area_light(
+            position=self._polar_pos(tgt, d, 55.0, 28.0),
+            target=tgt,
+            width=0.65 * d,
+            height=0.65 * d,
+            color=color,
+            intensity=float(intensity) * float(side_fill_ratio),
+        )
+        # Overhead top diffuser
+        self.add_area_light(
+            position=self._polar_pos(tgt, d, 0.0, 82.0),
+            target=tgt,
+            width=0.85 * d,
+            height=0.55 * d,
+            color=color,
+            intensity=float(intensity) * float(overhead_ratio),
         )
         return self
 
@@ -576,6 +691,27 @@ class Scene:
             session=session,
         )
 
+    def inspect_lighting(
+        self,
+        *,
+        samples: int = 4,
+        width: int = 160,
+        height: int = 90,
+        backend: RenderBackend = "auto",
+        session: PrismxSession | None = None,
+    ) -> LightingReport:
+        return _invoke_engine(  # type: ignore[return-value]
+            {
+                "op": "inspect_lighting",
+                "scene": self.to_ir(),
+                "samples": int(samples),
+                "width": int(width),
+                "height": int(height),
+                "backend": backend,
+            },
+            session=session,
+        )
+
     def render_still(
         self,
         output_path: str | Path,
@@ -587,6 +723,8 @@ class Scene:
         seed: int = 0,
         indirect_clamp: float = 10.0,
         tone_mapper: ToneMapper = "agx",
+        denoise: bool = False,
+        denoise_iterations: int = 3,
         output_format: OutputFormat | None = None,
         session: PrismxSession | None = None,
     ) -> RenderStillResult:
@@ -610,6 +748,8 @@ class Scene:
                     "seed": int(seed),
                     "indirect_clamp": float(indirect_clamp),
                     "tone_mapper": tone_mapper,
+                    "denoise": bool(denoise),
+                    "denoise_iterations": int(denoise_iterations),
                     "format": fmt,
                     "output_path": str(out),
                 },
