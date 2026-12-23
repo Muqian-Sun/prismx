@@ -6,7 +6,9 @@ import type {
   AssetInspectReport,
   FramingReport,
   HostProbeReport,
+  LightingReport,
   OutputFormat,
+  ProceduralTextureSpec,
   RenderBackend,
   RenderEngine,
   RenderStillResult,
@@ -137,7 +139,12 @@ export class Scene {
       ior?: number;
       transmission?: number;
       clearcoat?: number;
+      subsurface?: number;
+      subsurfaceColor?: Vec3 | null;
+      sheen?: number;
+      sheenTint?: Vec3;
       baseColorTexture?: string | null;
+      proceduralTexture?: ProceduralTextureSpec | null;
     },
   ): this {
     const rawColor = opts?.baseColor ?? [0.8, 0.8, 0.8, 1.0];
@@ -150,7 +157,12 @@ export class Scene {
       ior: opts?.ior ?? 1.5,
       transmission: opts?.transmission ?? 0.0,
       clearcoat: opts?.clearcoat ?? 0.0,
+      subsurface: opts?.subsurface ?? 0.0,
+      subsurface_color: opts?.subsurfaceColor ?? null,
+      sheen: opts?.sheen ?? 0.0,
+      sheen_tint: opts?.sheenTint ?? [1.0, 1.0, 1.0],
       base_color_texture: opts?.baseColorTexture ?? null,
+      procedural_texture: opts?.proceduralTexture ?? null,
     };
     return this;
   }
@@ -211,6 +223,107 @@ export class Scene {
       height: opts.height,
       color: opts.color ?? [1.0, 1.0, 1.0],
       intensity: opts.intensity ?? 1.0,
+    });
+    return this;
+  }
+
+  private static polarPos(target: Vec3, distance: number, azimuthDeg: number, elevationDeg: number): Vec3 {
+    const az = (azimuthDeg * Math.PI) / 180.0;
+    const el = (elevationDeg * Math.PI) / 180.0;
+    const cosEl = Math.cos(el);
+    return [
+      target[0] + distance * Math.sin(az) * cosEl,
+      target[1] + distance * Math.sin(el),
+      target[2] + distance * Math.cos(az) * cosEl,
+    ];
+  }
+
+  addThreePointLighting(opts?: {
+    target?: Vec3;
+    distance?: number;
+    keyIntensity?: number;
+    fillRatio?: number;
+    rimRatio?: number;
+    warmKeyColor?: Vec3;
+    coolFillColor?: Vec3;
+    rimColor?: Vec3;
+    rigAzimuthDeg?: number;
+  }): this {
+    const tgt: Vec3 = opts?.target ?? [0.0, 0.5, 0.0];
+    const d = Math.max(opts?.distance ?? 4.0, 0.25);
+    const keyInt = opts?.keyIntensity ?? 22.0;
+    const fillRatio = opts?.fillRatio ?? 0.35;
+    const rimRatio = opts?.rimRatio ?? 0.65;
+    const azOff = opts?.rigAzimuthDeg ?? 0.0;
+    const keyScale = 0.45;
+    const fillScale = 0.60;
+    const rimScale = 0.35;
+
+    this.addAreaLight({
+      position: Scene.polarPos(tgt, d, 40.0 + azOff, 38.0),
+      target: tgt,
+      width: keyScale * d,
+      height: keyScale * d,
+      color: opts?.warmKeyColor ?? [1.0, 0.96, 0.90],
+      intensity: keyInt,
+    });
+    this.addAreaLight({
+      position: Scene.polarPos(tgt, d, -48.0 + azOff, 18.0),
+      target: tgt,
+      width: fillScale * d,
+      height: fillScale * d,
+      color: opts?.coolFillColor ?? [0.75, 0.86, 1.0],
+      intensity: keyInt * fillRatio * (keyScale / fillScale) ** 2,
+    });
+    this.addAreaLight({
+      position: Scene.polarPos(tgt, d, 155.0 + azOff, 45.0),
+      target: tgt,
+      width: rimScale * d,
+      height: rimScale * d,
+      color: opts?.rimColor ?? [0.95, 0.98, 1.0],
+      intensity: keyInt * rimRatio * (keyScale / rimScale) ** 2,
+    });
+    return this;
+  }
+
+  addStudioSoftboxLighting(opts?: {
+    target?: Vec3;
+    distance?: number;
+    intensity?: number;
+    overheadRatio?: number;
+    sideFillRatio?: number;
+    color?: Vec3;
+  }): this {
+    const tgt: Vec3 = opts?.target ?? [0.0, 0.5, 0.0];
+    const d = Math.max(opts?.distance ?? 3.5, 0.25);
+    const baseInt = opts?.intensity ?? 18.0;
+    const overheadRatio = opts?.overheadRatio ?? 0.6;
+    const sideFillRatio = opts?.sideFillRatio ?? 0.45;
+    const color: Vec3 = opts?.color ?? [1.0, 0.99, 0.97];
+
+    this.addAreaLight({
+      position: Scene.polarPos(tgt, d, -55.0, 28.0),
+      target: tgt,
+      width: 0.65 * d,
+      height: 0.65 * d,
+      color,
+      intensity: baseInt,
+    });
+    this.addAreaLight({
+      position: Scene.polarPos(tgt, d, 55.0, 28.0),
+      target: tgt,
+      width: 0.65 * d,
+      height: 0.65 * d,
+      color,
+      intensity: baseInt * sideFillRatio,
+    });
+    this.addAreaLight({
+      position: Scene.polarPos(tgt, d, 0.0, 82.0),
+      target: tgt,
+      width: 0.85 * d,
+      height: 0.55 * d,
+      color,
+      intensity: baseInt * overheadRatio,
     });
     return this;
   }
@@ -381,6 +494,26 @@ export class Scene {
     );
   }
 
+  async inspectLighting(options?: {
+    samples?: number;
+    width?: number;
+    height?: number;
+    backend?: RenderBackend;
+    session?: PrismxSession;
+  }): Promise<LightingReport> {
+    return invokeEngine<LightingReport>(
+      {
+        op: 'inspect_lighting',
+        scene: this.toIr(),
+        samples: options?.samples ?? 4,
+        width: options?.width ?? 160,
+        height: options?.height ?? 90,
+        backend: options?.backend ?? 'auto',
+      },
+      { session: options?.session },
+    );
+  }
+
   async renderStill(
     outputPath: string,
     opts?: {
@@ -391,6 +524,8 @@ export class Scene {
       seed?: number;
       indirectClamp?: number;
       toneMapper?: ToneMapper;
+      denoise?: boolean;
+      denoiseIterations?: number;
       format?: OutputFormat;
       session?: PrismxSession;
     },
@@ -409,6 +544,8 @@ export class Scene {
           seed: opts?.seed ?? 0,
           indirect_clamp: opts?.indirectClamp ?? 10.0,
           tone_mapper: opts?.toneMapper ?? 'agx',
+          denoise: opts?.denoise ?? false,
+          denoise_iterations: opts?.denoiseIterations ?? 3,
           format,
           output_path: outputPath,
         },

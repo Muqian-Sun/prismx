@@ -13,6 +13,31 @@ AlignAxis = Literal["x", "y", "z"]
 AlignAnchor = Literal["min", "center", "max"]
 
 
+class CheckerTextureSpec(TypedDict, total=False):
+    type: Literal["checker"]
+    color_a: list[float]
+    color_b: list[float]
+    scale: float
+
+
+class NoiseTextureSpec(TypedDict, total=False):
+    type: Literal["noise"]
+    color_a: list[float]
+    color_b: list[float]
+    scale: float
+    octaves: int
+
+
+class GradientTextureSpec(TypedDict, total=False):
+    type: Literal["gradient"]
+    color_a: list[float]
+    color_b: list[float]
+    axis: AlignAxis
+
+
+ProceduralTextureSpec = CheckerTextureSpec | NoiseTextureSpec | GradientTextureSpec
+
+
 class AdapterSummary(TypedDict):
     name: str
     backend: str
@@ -129,6 +154,45 @@ class FramingReport(TypedDict):
     ray_grid: list[int]
     objects: list[ObjectFramingSummary]
     warnings: list[FramingWarning]
+
+
+class ObjectLightingSummary(TypedDict):
+    id: str
+    is_static_support: bool
+    pixel_count: int
+    frame_coverage_pct: float
+    mean_luminance: float
+    mean_ev: float
+    p10_luminance: float
+    p90_luminance: float
+    key_fill_ratio: float
+    crushed_shadow_pct: float
+    clipped_highlight_pct: float
+    contrast_delta_e: float
+
+
+class LightingWarning(TypedDict):
+    code: str
+    severity: str
+    object_id: str | None
+    message: str
+
+
+class LightingReport(TypedDict):
+    timing_ms: float
+    resolution: list[int]
+    samples: int
+    backend_used: str
+    mean_luminance: float
+    median_luminance: float
+    mean_ev: float
+    p05_ev: float
+    p95_ev: float
+    dynamic_range_stops: float
+    crushed_shadow_pct: float
+    clipped_highlight_pct: float
+    objects: list[ObjectLightingSummary]
+    warnings: list[LightingWarning]
 
 
 class RenderStillResult(TypedDict):

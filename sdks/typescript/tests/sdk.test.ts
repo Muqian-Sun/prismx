@@ -58,6 +58,42 @@ test('warm PrismxSession runs spatial -> placeOn -> framing -> renderStill clean
     const res = await scene.renderStill(outPng, { engine: 'raster', backend: 'auto', session });
     assert.ok(fs.statSync(outPng).size > 1000);
     assert.equal(res.width, 320);
+
+    // M1 telemetry + layered PBR + procedural texture + 3-point rig + denoised path_trace
+    scene.addMaterial('velvet', {
+      baseColor: [0.85, 0.25, 0.18, 1.0],
+      roughness: 0.35,
+      subsurface: 0.35,
+      subsurfaceColor: [0.95, 0.35, 0.25],
+      sheen: 0.45,
+      sheenTint: [1.0, 0.9, 0.85],
+      proceduralTexture: { type: 'checker', color_a: [0.7, 0.2, 0.15], color_b: [0.95, 0.4, 0.3], scale: 3.0 },
+    });
+    scene.objects[1].material = 'velvet';
+    scene.lights = [];
+    scene.setEnvironmentSolid([0.001, 0.001, 0.001]);
+    const darkReport = await scene.inspectLighting({ samples: 2, width: 128, height: 72, session });
+    assert.ok(darkReport.warnings.some((w) => w.code === 'UNDEREXPOSED'));
+
+    scene.setEnvironmentSolid([0.04, 0.05, 0.07]);
+    scene.addThreePointLighting({ target: [0.0, 0.5, 0.0], distance: 4.0 });
+    const healedReport = await scene.inspectLighting({ samples: 4, width: 160, height: 90, session });
+    assert.ok(!healedReport.warnings.some((w) => w.code === 'UNDEREXPOSED' || w.code === 'OVEREXPOSED'));
+    const cubeLit = healedReport.objects.find((o) => o.id === 'cube');
+    assert.ok(cubeLit && cubeLit.contrast_delta_e > 10.0);
+
+    const ptPng = path.join(tmpDir, 'pathtrace_denoised.png');
+    const ptRes = await scene.renderStill(ptPng, {
+      engine: 'path_trace',
+      backend: 'auto',
+      samples: 4,
+      maxBounces: 4,
+      denoise: true,
+      denoiseIterations: 3,
+      session,
+    });
+    assert.equal(ptRes.engine_used, 'path_trace');
+    assert.ok(fs.statSync(ptPng).size > 1000);
   } finally {
     await session.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -10,6 +10,11 @@ export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
 export type Vec4 = [number, number, number, number];
 
+export type ProceduralTextureSpec =
+  | { type: 'checker'; color_a?: Vec3; color_b?: Vec3; scale?: number }
+  | { type: 'noise'; color_a?: Vec3; color_b?: Vec3; scale?: number; octaves?: number }
+  | { type: 'gradient'; color_a?: Vec3; color_b?: Vec3; axis?: AlignAxis };
+
 export interface Diagnostic {
   path: string;
   code: string;
@@ -134,6 +139,45 @@ export interface FramingReport {
   ray_grid: [number, number];
   objects: ObjectFramingSummary[];
   warnings: FramingWarning[];
+}
+
+export interface ObjectLightingSummary {
+  id: string;
+  is_static_support: boolean;
+  pixel_count: number;
+  frame_coverage_pct: number;
+  mean_luminance: number;
+  mean_ev: number;
+  p10_luminance: number;
+  p90_luminance: number;
+  key_fill_ratio: number;
+  crushed_shadow_pct: number;
+  clipped_highlight_pct: number;
+  contrast_delta_e: number;
+}
+
+export interface LightingWarning {
+  code: string;
+  severity: string;
+  object_id: string | null;
+  message: string;
+}
+
+export interface LightingReport {
+  timing_ms: number;
+  resolution: [number, number];
+  samples: number;
+  backend_used: string;
+  mean_luminance: number;
+  median_luminance: number;
+  mean_ev: number;
+  p05_ev: number;
+  p95_ev: number;
+  dynamic_range_stops: number;
+  crushed_shadow_pct: number;
+  clipped_highlight_pct: number;
+  objects: ObjectLightingSummary[];
+  warnings: LightingWarning[];
 }
 
 export interface RenderStillResult {

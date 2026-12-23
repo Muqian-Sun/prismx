@@ -91,18 +91,107 @@ class PrismxSdkTests(unittest.TestCase):
         self.assertIn("DUPLICATE_OBJECT_ID", codes)
         self.assertIn("UNKNOWN_MATERIAL", codes)
 
-    def test_explicit_gpu_pathtrace_rejects_silent_cpu_fallback(self) -> None:
+    def test_explicit_gpu_pathtrace_uses_gpu_or_rejects_without_fallback(self) -> None:
+        info = prismx.probe()
         scene = prismx.Scene(width=160, height=90)
+        scene.add_directional_light(direction=[-0.4, -1.0, -0.3], intensity=3.0)
         scene.add_sphere("ball", radius=0.5, position=[0.0, 0.5, 0.0])
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(prismx.PrismxError) as ctx:
-                scene.render_still(
+            if info["gpu_available"]:
+                res = scene.render_still(
                     Path(tmp) / "out.png",
                     engine="path_trace",
                     backend="gpu",
-                    samples=2,
+                    samples=4,
+                    denoise=True,
+                    denoise_iterations=2,
                 )
-            self.assertEqual(ctx.exception.code, "GPU_UNAVAILABLE")
+                self.assertEqual(res["backend_used"], info["gpu_backend"])
+                self.assertNotEqual(res["backend_used"], "cpu")
+                self.assertTrue((Path(tmp) / "out.png").is_file())
+            else:
+                with self.assertRaises(prismx.PrismxError) as ctx:
+                    scene.render_still(
+                        Path(tmp) / "out.png",
+                        engine="path_trace",
+                        backend="gpu",
+                        samples=2,
+                    )
+                self.assertEqual(ctx.exception.code, "GPU_UNAVAILABLE")
+
+    def test_m1_lighting_telemetry_layered_pbr_and_denoiser(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str, prismx.PrismxSession() as sess:
+            tmp = Path(tmp_str)
+            scene = prismx.Scene(width=320, height=180)
+            scene.set_camera(position=[0.0, 1.3, 3.8], target=[0.0, 0.5, 0.0])
+            scene.add_material(
+                "velvet_marble",
+                base_color=[0.85, 0.25, 0.18, 1.0],
+                roughness=0.35,
+                subsurface=0.35,
+                subsurface_color=[0.95, 0.35, 0.25],
+                sheen=0.45,
+                sheen_tint=[1.0, 0.9, 0.85],
+                procedural_texture={
+                    "type": "noise",
+                    "color_a": [0.75, 0.2, 0.15],
+                    "color_b": [0.95, 0.45, 0.35],
+                    "scale": 3.0,
+                    "octaves": 4,
+                },
+            )
+            scene.add_material(
+                "checker_floor",
+                roughness=0.6,
+                procedural_texture={
+                    "type": "checker",
+                    "color_a": [0.12, 0.13, 0.15],
+                    "color_b": [0.22, 0.24, 0.27],
+                    "scale": 2.0,
+                },
+            )
+            scene.add_plane("floor", width=10.0, depth=10.0, material="checker_floor", is_static_support=True)
+            scene.add_sphere("hero", radius=0.5, material="velvet_marble", position=[0.0, 0.5, 0.0])
+
+            # Negative 1: pitch dark environment, zero lights -> UNDEREXPOSED
+            scene.set_environment_solid([0.001, 0.001, 0.001])
+            dark = scene.inspect_lighting(samples=2, width=128, height=72, session=sess)
+            dark_codes = {w["code"] for w in dark["warnings"]}
+            self.assertIn("UNDEREXPOSED", dark_codes, dark["warnings"])
+
+            # Negative 2: blown-out spotlight -> OVEREXPOSED
+            scene.add_directional_light(direction=[0.0, -1.0, -0.3], intensity=120.0)
+            blown = scene.inspect_lighting(samples=2, width=128, height=72, session=sess)
+            blown_codes = {w["code"] for w in blown["warnings"]}
+            self.assertIn("OVEREXPOSED", blown_codes, blown["warnings"])
+
+            # Positive: agent resets lights -> studio backdrop + 3-point rig
+            scene.lights.clear()
+            scene.set_environment_solid([0.04, 0.05, 0.07])
+            scene.add_three_point_lighting(target=[0.0, 0.5, 0.0], distance=4.0)
+            healed = scene.inspect_lighting(samples=4, width=160, height=90, session=sess)
+            healed_codes = {w["code"] for w in healed["warnings"]}
+            self.assertNotIn("UNDEREXPOSED", healed_codes, healed["warnings"])
+            self.assertNotIn("OVEREXPOSED", healed_codes, healed["warnings"])
+            hero_lit = next(o for o in healed["objects"] if o["id"] == "hero")
+            self.assertGreater(hero_lit["contrast_delta_e"], 10.0)
+
+            # Test softbox helper + denoised path trace render
+            scene.lights.clear()
+            scene.add_studio_softbox_lighting(target=[0.0, 0.5, 0.0])
+            out_png = tmp / "denoised_softbox.png"
+            pt_res = scene.render_still(
+                out_png,
+                engine="path_trace",
+                backend="auto",
+                samples=4,
+                max_bounces=4,
+                denoise=True,
+                denoise_iterations=3,
+                session=sess,
+            )
+            self.assertGreater(out_png.stat().st_size, 1000)
+            self.assertEqual(pt_res["engine_used"], "path_trace")
 
     def test_agent_zero_screenshot_self_healing_and_dual_track_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str, prismx.PrismxSession() as sess:
