@@ -1,0 +1,16 @@
+/target/
+**/node_modules/
+**/dist/
+**/__pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/
+sdks/python/src/prismx/bin/
+sdks/typescript/bin/
+*.png
+*.exr
+*.mp4
+*.webm
+*.whl
+*.tgz
+.DS_Store

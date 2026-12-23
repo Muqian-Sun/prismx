@@ -1,0 +1,17 @@
+[package]
+name = "prismx-geom"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+prismx-ir.workspace = true
+exr.workspace = true
+glam.workspace = true
+gltf.workspace = true
+image.workspace = true
+obvhs.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tobj.workspace = true

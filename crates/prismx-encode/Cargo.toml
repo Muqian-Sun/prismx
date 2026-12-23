@@ -1,0 +1,13 @@
+[package]
+name = "prismx-encode"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+exr.workspace = true
+image.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

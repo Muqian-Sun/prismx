@@ -1,0 +1,127 @@
+use crate::scene::{RenderStillOptions, SceneDocument, UpAxis};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const PROTOCOL_MAGIC: &[u8; 4] = b"PRMX";
+pub const PROTOCOL_VERSION: u32 = 1;
+
+fn default_ray_grid_w() -> u32 {
+    160
+}
+
+fn default_ray_grid_h() -> u32 {
+    90
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+}
+
+impl Diagnostic {
+    pub fn new(path: impl Into<String>, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RuntimeCommand {
+    Probe,
+    Validate {
+        scene: SceneDocument,
+    },
+    InspectAsset {
+        path: String,
+        #[serde(default)]
+        up_axis: UpAxis,
+    },
+    InspectSpatial {
+        scene: SceneDocument,
+    },
+    InspectFraming {
+        scene: SceneDocument,
+        #[serde(default = "default_ray_grid_w")]
+        ray_grid_width: u32,
+        #[serde(default = "default_ray_grid_h")]
+        ray_grid_height: u32,
+    },
+    RenderStill {
+        scene: SceneDocument,
+        options: RenderStillOptions,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtocolRequest {
+    pub magic: String,
+    pub version: u32,
+    pub sdk_name: String,
+    pub sdk_version: String,
+    pub command: RuntimeCommand,
+}
+
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("missing PRMX magic header")]
+    InvalidMagic,
+    #[error("unsupported protocol version: {0}")]
+    UnsupportedVersion(u32),
+    #[error("failed to decode MessagePack request: {0}")]
+    Decode(#[from] rmp_serde::decode::Error),
+}
+
+pub fn decode_request(raw: &[u8]) -> Result<ProtocolRequest, ProtocolError> {
+    if raw.len() < PROTOCOL_MAGIC.len() || &raw[..4] != PROTOCOL_MAGIC {
+        return Err(ProtocolError::InvalidMagic);
+    }
+    let req: ProtocolRequest = rmp_serde::from_slice(&raw[4..])?;
+    if req.magic != "PRMX" {
+        return Err(ProtocolError::InvalidMagic);
+    }
+    if req.version != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion(req.version));
+    }
+    Ok(req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_protocol_request() {
+        let req = ProtocolRequest {
+            magic: "PRMX".into(),
+            version: PROTOCOL_VERSION,
+            sdk_name: "prismx-py".into(),
+            sdk_version: "0.1.0".into(),
+            command: RuntimeCommand::Probe,
+        };
+        let mut buf = PROTOCOL_MAGIC.to_vec();
+        buf.extend_from_slice(&rmp_serde::to_vec_named(&req).unwrap());
+        let decoded = decode_request(&buf).unwrap();
+        assert_eq!(decoded.version, 1);
+    }
+
+    #[test]
+    fn rejects_wrong_magic_or_version() {
+        assert!(matches!(decode_request(b"BAD!"), Err(ProtocolError::InvalidMagic)));
+        let req = ProtocolRequest {
+            magic: "PRMX".into(),
+            version: 99,
+            sdk_name: "test".into(),
+            sdk_version: "0.1.0".into(),
+            command: RuntimeCommand::Probe,
+        };
+        let mut buf = PROTOCOL_MAGIC.to_vec();
+        buf.extend_from_slice(&rmp_serde::to_vec_named(&req).unwrap());
+        assert!(matches!(decode_request(&buf), Err(ProtocolError::UnsupportedVersion(99))));
+    }
+}

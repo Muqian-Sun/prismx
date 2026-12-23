@@ -1,0 +1,31 @@
+Prismx Source-Available License 1.0 (PSAL-1.0)
+Copyright (c) 2026 Muqian Sun and prismx contributors.
+
+1. Grant of Free License (Personal, Educational, and Small-Team Use)
+   Permission is hereby granted, free of charge, to any individual or entity
+   to use, copy, modify, and distribute the Software in source or binary form,
+   solely if ALL of the following conditions are met:
+   (a) You are an individual using the Software for personal, research, or
+       educational purposes; OR
+   (b) You are a non-profit organization or academic institution; OR
+   (c) You are a for-profit organization or commercial entity with at most
+       three (3) individuals in total (including employees, contractors,
+       and partners) across all affiliated entities.
+
+2. Commercial License Requirement
+   Any use, deployment, redistribution, or offering of the Software (including
+   SaaS, cloud rendering APIs, or commercial AI agent pipelines) by or on
+   behalf of any for-profit entity with four (4) or more individuals requires
+   a valid paid Commercial License from the copyright holder.
+
+3. Conditions
+   All redistributions of source code or binaries must retain this License
+   and the accompanying NOTICE file. Third-party open-source dependencies
+   listed in NOTICE remain governed by their respective permissive licenses.
+
+4. Disclaimer of Warranty & Limitation of Liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. IN NO EVENT
+   SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE FOR ANY CLAIM,
+   DAMAGES, OR OTHER LIABILITY ARISING FROM THE SOFTWARE.

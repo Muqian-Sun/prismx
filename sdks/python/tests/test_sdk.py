@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import json
+import struct
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import prismx
+
+
+def _write_test_glb_box(path: Path, half: float = 0.5) -> None:
+    pts = [
+        (-half, -half, half),
+        (half, -half, half),
+        (half, half, half),
+        (-half, half, half),
+        (half, -half, -half),
+        (-half, -half, -half),
+        (-half, half, -half),
+        (half, half, -half),
+    ]
+    idx = [
+        0, 1, 2, 0, 2, 3,
+        4, 5, 6, 4, 6, 7,
+        1, 4, 7, 1, 7, 2,
+        5, 0, 3, 5, 3, 6,
+        3, 2, 7, 3, 7, 6,
+        5, 4, 1, 5, 1, 0,
+    ]
+    bin_buf = bytearray()
+    for x, y, z in pts:
+        bin_buf.extend(struct.pack("<fff", x, y, z))
+    idx_off = len(bin_buf)
+    for i in idx:
+        bin_buf.extend(struct.pack("<H", i))
+    while len(bin_buf) % 4 != 0:
+        bin_buf.append(0)
+
+    gltf_json = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "PyCube"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": len(bin_buf)}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(pts) * 12, "target": 34962},
+            {"buffer": 0, "byteOffset": idx_off, "byteLength": len(idx) * 2, "target": 34963},
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": len(pts),
+                "type": "VEC3",
+                "min": [-half, -half, -half],
+                "max": [half, half, half],
+            },
+            {"bufferView": 1, "componentType": 5123, "count": len(idx), "type": "SCALAR"},
+        ],
+    }
+    jb = bytearray(json.dumps(gltf_json).encode("utf-8"))
+    while len(jb) % 4 != 0:
+        jb.extend(b" ")
+    total = 12 + 8 + len(jb) + 8 + len(bin_buf)
+    glb = bytearray()
+    glb.extend(b"glTF")
+    glb.extend(struct.pack("<III", 2, total, len(jb)))
+    glb.extend(struct.pack("<I", 0x4E4F534A))
+    glb.extend(jb)
+    glb.extend(struct.pack("<II", len(bin_buf), 0x004E4942))
+    glb.extend(bin_buf)
+    path.write_bytes(bytes(glb))
+
+
+class PrismxSdkTests(unittest.TestCase):
+    def test_probe_and_validation_errors(self) -> None:
+        info = prismx.probe()
+        self.assertEqual(info["engine_version"], "0.1.0")
+        self.assertGreaterEqual(info["cpu_cores"], 1)
+
+        bad = prismx.Scene()
+        bad.add_box("dup", material="missing_mat")
+        bad.add_box("dup")
+        with self.assertRaises(prismx.PrismxError) as ctx:
+            bad.validate()
+        self.assertEqual(ctx.exception.code, "VALIDATION_FAILED")
+        codes = {d.code for d in ctx.exception.diagnostics}
+        self.assertIn("DUPLICATE_OBJECT_ID", codes)
+        self.assertIn("UNKNOWN_MATERIAL", codes)
+
+    def test_explicit_gpu_pathtrace_rejects_silent_cpu_fallback(self) -> None:
+        scene = prismx.Scene(width=160, height=90)
+        scene.add_sphere("ball", radius=0.5, position=[0.0, 0.5, 0.0])
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(prismx.PrismxError) as ctx:
+                scene.render_still(
+                    Path(tmp) / "out.png",
+                    engine="path_trace",
+                    backend="gpu",
+                    samples=2,
+                )
+            self.assertEqual(ctx.exception.code, "GPU_UNAVAILABLE")
+
+    def test_agent_zero_screenshot_self_healing_and_dual_track_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str, prismx.PrismxSession() as sess:
+            tmp = Path(tmp_str)
+            glb_path = tmp / "pedestal.glb"
+            _write_test_glb_box(glb_path, 0.5)
+
+            asset_info = prismx.inspect_asset(glb_path, session=sess)
+            self.assertEqual(asset_info["format"], "glb")
+            self.assertEqual(asset_info["triangle_count"], 12)
+            self.assertAlmostEqual(asset_info["size_m"][1], 1.0, places=3)
+
+            scene = prismx.Scene(width=320, height=180)
+            scene.set_camera(position=[0.0, 1.5, 4.5], target=[0.0, 0.8, 0.0])
+            scene.add_directional_light(direction=[-0.5, -1.0, -0.5], intensity=4.0)
+            scene.add_material("gold", base_color=[0.95, 0.72, 0.25, 1.0], metallic=0.95, roughness=0.2)
+            scene.add_plane("floor", width=12.0, depth=12.0, is_static_support=True)
+            scene.add_gltf("pedestal", glb_path, position=[0.0, 0.5, 0.0])
+            # Hero floats 25mm above pedestal + wall blocks hero + collides with pedestal
+            scene.add_sphere("hero", radius=0.4, material="gold", position=[0.0, 1.425, 0.0])
+            scene.add_box("blocker", size=[2.0, 2.0, 0.3], position=[0.0, 1.0, 1.8])
+
+            spatial = scene.inspect_spatial(session=sess)
+            warn_codes = {w["code"] for w in spatial["warnings"]}
+            self.assertIn("FLOATING_OBJECT", warn_codes)
+            hero_summary = next(o for o in spatial["objects"] if o["id"] == "hero")
+            self.assertEqual(hero_summary["support_status"], "floating")
+            self.assertAlmostEqual(hero_summary["vertical_gap_mm"] or 0.0, 25.0, delta=0.5)
+
+            framing_blocked = scene.inspect_framing(session=sess)
+            hero_frame = next(o for o in framing_blocked["objects"] if o["id"] == "hero")
+            self.assertLess(hero_frame["visibility_pct"], 10.0)
+            self.assertTrue(any(occ["id"] == "blocker" for occ in hero_frame["occluders"]))
+
+            # Agent heals scene declaratively using spatial + framing telemetry without rendering
+            scene.objects = [o for o in scene.objects if o["id"] != "blocker"]
+            scene.place_on("hero", "pedestal", align_xz=True)
+
+            t0 = time.perf_counter()
+            healed_spatial = scene.inspect_spatial(session=sess)
+            spatial_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(len(healed_spatial["warnings"]), 0, healed_spatial["warnings"])
+            self.assertEqual(len(healed_spatial["collisions"]), 0)
+            self.assertLess(spatial_ms, 500.0)
+
+            healed_framing = scene.inspect_framing(session=sess)
+            hero_ok = next(o for o in healed_framing["objects"] if o["id"] == "hero")
+            self.assertGreater(hero_ok["visibility_pct"], 95.0)
+            self.assertGreater(hero_ok["frame_coverage_pct"], 1.0)
+
+            # Dual-track rendering: CPU PathTrace EXR + Raster PNG
+            exr_path = tmp / "path_trace.exr"
+            pt_res = scene.render_still(
+                exr_path,
+                engine="path_trace",
+                backend="cpu",
+                samples=4,
+                max_bounces=4,
+                seed=7,
+                tone_mapper="agx",
+                session=sess,
+            )
+            self.assertEqual(pt_res["backend_used"], "cpu")
+            self.assertEqual(pt_res["format"], "exr")
+            self.assertGreater(exr_path.stat().st_size, 1000)
+
+            png_path = tmp / "raster.png"
+            raster_res = scene.render_still(
+                png_path,
+                engine="raster",
+                backend="auto",
+                tone_mapper="agx",
+                session=sess,
+            )
+            self.assertGreater(png_path.stat().st_size, 1000)
+            probe_info = sess.probe()
+            if probe_info["gpu_available"]:
+                self.assertEqual(raster_res["backend_used"], probe_info["gpu_backend"])
+            else:
+                self.assertEqual(raster_res["backend_used"], "cpu")
+
+
+if __name__ == "__main__":
+    unittest.main()

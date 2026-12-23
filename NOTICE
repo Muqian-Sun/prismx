@@ -1,0 +1,10 @@
+prismx
+Copyright (c) 2026 Muqian Sun
+
+This software incorporates third-party open-source Rust, TypeScript, and Python
+components licensed under permissive open-source licenses (MIT, Apache-2.0,
+BSD-2-Clause, BSD-3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0, BSL-1.0).
+
+No GPL, AGPL, or LGPL dependencies are linked into prismx binaries.
+Third-party attribution notices are verifiable from Cargo.lock via
+`scripts/audit_licenses.py` and `deny.toml`.

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prismx"
+version = "0.1.0"
+description = "Official Python SDK for prismx: AI-native data-perceivable cross-platform GPU/CPU Rust 3D rendering engine."
+requires-python = ">=3.10"
+license = { text = "Prismx Source-Available License 1.0" }
+keywords = ["3d", "rendering", "path-tracing", "wgpu", "rust", "ai-agent", "spatial-inspection"]
+dependencies = ["msgpack>=1.0.8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+prismx = ["py.typed", "bin/*"]

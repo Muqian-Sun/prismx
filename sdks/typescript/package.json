@@ -1,0 +1,34 @@
+{
+  "name": "@prismx/sdk",
+  "version": "0.1.0",
+  "description": "Official TypeScript SDK for prismx: AI-native data-perceivable cross-platform GPU/CPU Rust 3D rendering engine.",
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "keywords": ["3d", "rendering", "path-tracing", "wgpu", "rust", "ai-agent", "spatial-inspection"],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "bin"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "dependencies": {
+    "@msgpack/msgpack": "^3.1.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "prismx-runtime"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+prismx-ir.workspace = true
+prismx-geom.workspace = true
+prismx-physics.workspace = true
+prismx-inspect.workspace = true
+prismx-render.workspace = true
+prismx-encode.workspace = true
+mimalloc.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

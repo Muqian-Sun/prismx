@@ -1,0 +1,404 @@
+use std::collections::BTreeMap;
+use std::io::{self, BufReader, Read, Write};
+use std::process::ExitCode;
+
+use prismx_encode::{write_exr, write_png};
+use prismx_geom::{
+    build_world_bvh, inspect_asset, resolve_scene_objects, GeomError, SessionAssetCache,
+};
+use prismx_inspect::{inspect_framing, inspect_spatial};
+use prismx_ir::{
+    decode_request, validate_scene, Diagnostic, OutputFormat, ProtocolRequest, RuntimeCommand,
+    SceneDocument,
+};
+use prismx_physics::{solve_scene_constraints, PhysicsError};
+use prismx_render::{
+    hdr_to_rgba8, probe_host, render_hdr_frame, GpuContext, HostProbeReport, RenderError,
+};
+use serde::Serialize;
+
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const MAX_SESSION_FRAME_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum RuntimeEvent<T: Serialize> {
+    Result {
+        ok: bool,
+        data: T,
+    },
+    Error {
+        ok: bool,
+        code: String,
+        message: String,
+        diagnostics: Vec<Diagnostic>,
+    },
+}
+
+#[derive(Serialize)]
+struct RenderStillResult {
+    output_path: String,
+    width: u32,
+    height: u32,
+    format: OutputFormat,
+    engine_used: prismx_ir::RenderEngine,
+    backend_used: String,
+    gpu_device: Option<String>,
+    tone_mapper: prismx_ir::ToneMapper,
+    elapsed_ms: f64,
+}
+
+#[derive(Default)]
+struct SessionState {
+    probe_cache: Option<HostProbeReport>,
+    asset_cache: SessionAssetCache,
+    gpu_ctx: Option<GpuContext>,
+}
+
+fn emit_json_line<T: Serialize>(val: &T) {
+    let mut out = io::stdout().lock();
+    if let Ok(line) = serde_json::to_string(val) {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+fn emit_error(code: &str, message: impl Into<String>, diagnostics: Vec<Diagnostic>) {
+    emit_json_line(&RuntimeEvent::<()>::Error {
+        ok: false,
+        code: code.to_string(),
+        message: message.into(),
+        diagnostics,
+    });
+}
+
+fn error_code_for_render(err: &RenderError) -> &'static str {
+    match err {
+        RenderError::GpuUnavailable(_) => "GPU_UNAVAILABLE",
+        RenderError::GpuError(_) => "GPU_ERROR",
+        RenderError::Geom(_) => "ASSET_LOAD_FAILED",
+        RenderError::InvalidParam(_) => "INVALID_PARAM",
+    }
+}
+
+fn resolve_and_solve(
+    scene: &SceneDocument,
+    cache: Option<&mut SessionAssetCache>,
+) -> Result<Vec<prismx_geom::ResolvedObject>, (&'static str, String, Vec<Diagnostic>)> {
+    let diags = validate_scene(scene, true);
+    if !diags.is_empty() {
+        return Err(("VALIDATION_FAILED", "scene validation failed".into(), diags));
+    }
+    let mut objects = resolve_scene_objects(scene, cache).map_err(|e: GeomError| {
+        ("ASSET_LOAD_FAILED", e.to_string(), Vec::new())
+    })?;
+    solve_scene_constraints(scene, &mut objects).map_err(|e: PhysicsError| {
+        ("CONSTRAINT_ERROR", e.to_string(), Vec::new())
+    })?;
+    Ok(objects)
+}
+
+fn build_material_indices(
+    scene: &SceneDocument,
+    objects: &[prismx_geom::ResolvedObject],
+) -> BTreeMap<String, u32> {
+    let mut map = BTreeMap::new();
+    for (idx, name) in scene.materials.keys().enumerate() {
+        map.insert(name.clone(), (idx + 1) as u32);
+    }
+    let _ = objects;
+    map
+}
+
+fn dispatch_request(req: ProtocolRequest, state: &mut SessionState) -> ExitCode {
+    match req.command {
+        RuntimeCommand::Probe => {
+            if state.probe_cache.is_none() {
+                state.probe_cache = Some(probe_host());
+            }
+            emit_json_line(&RuntimeEvent::Result {
+                ok: true,
+                data: state.probe_cache.as_ref().unwrap(),
+            });
+            ExitCode::SUCCESS
+        }
+        RuntimeCommand::Validate { scene } => {
+            let diags = validate_scene(&scene, true);
+            if diags.is_empty() {
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: serde_json::json!({ "valid": true, "diagnostics": [] }),
+                });
+                ExitCode::SUCCESS
+            } else {
+                emit_error("VALIDATION_FAILED", "scene validation failed", diags);
+                ExitCode::from(1)
+            }
+        }
+        RuntimeCommand::InspectAsset { path, up_axis } => match inspect_asset(&path, up_axis) {
+            Ok(report) => {
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: report,
+                });
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                emit_error("ASSET_LOAD_FAILED", err.to_string(), Vec::new());
+                ExitCode::from(1)
+            }
+        },
+        RuntimeCommand::InspectSpatial { scene } => {
+            match resolve_and_solve(&scene, Some(&mut state.asset_cache)) {
+                Ok(objects) => {
+                    let report = inspect_spatial(&scene, &objects);
+                    emit_json_line(&RuntimeEvent::Result {
+                        ok: true,
+                        data: report,
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err((code, msg, diags)) => {
+                    emit_error(code, msg, diags);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        RuntimeCommand::InspectFraming {
+            scene,
+            ray_grid_width,
+            ray_grid_height,
+        } => match resolve_and_solve(&scene, Some(&mut state.asset_cache)) {
+            Ok(objects) => {
+                let mat_map = build_material_indices(&scene, &objects);
+                let bvh = build_world_bvh(&objects, &mat_map);
+                let report =
+                    inspect_framing(&scene, &objects, &bvh, ray_grid_width, ray_grid_height);
+                emit_json_line(&RuntimeEvent::Result {
+                    ok: true,
+                    data: report,
+                });
+                ExitCode::SUCCESS
+            }
+            Err((code, msg, diags)) => {
+                emit_error(code, msg, diags);
+                ExitCode::from(1)
+            }
+        },
+        RuntimeCommand::RenderStill { scene, options } => {
+            let objects = match resolve_and_solve(&scene, Some(&mut state.asset_cache)) {
+                Ok(objs) => objs,
+                Err((code, msg, diags)) => {
+                    emit_error(code, msg, diags);
+                    return ExitCode::from(1);
+                }
+            };
+            if state.probe_cache.is_none() {
+                state.probe_cache = Some(probe_host());
+            }
+            let rendered = match render_hdr_frame(
+                &scene,
+                &objects,
+                &options,
+                Some(&mut state.asset_cache),
+                Some(&mut state.gpu_ctx),
+                state.probe_cache.as_ref(),
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    emit_error(error_code_for_render(&err), err.to_string(), Vec::new());
+                    return ExitCode::from(1);
+                }
+            };
+
+            let encode_res = match options.format {
+                OutputFormat::Png => {
+                    let rgba8 = hdr_to_rgba8(&rendered.hdr.rgba, options.tone_mapper);
+                    write_png(
+                        &options.output_path,
+                        rendered.hdr.width,
+                        rendered.hdr.height,
+                        rgba8,
+                    )
+                }
+                OutputFormat::Exr => write_exr(
+                    &options.output_path,
+                    rendered.hdr.width,
+                    rendered.hdr.height,
+                    &rendered.hdr.rgba,
+                ),
+            };
+            if let Err(err) = encode_res {
+                emit_error("ENCODE_FAILED", err.to_string(), Vec::new());
+                return ExitCode::from(1);
+            }
+
+            emit_json_line(&RuntimeEvent::Result {
+                ok: true,
+                data: RenderStillResult {
+                    output_path: options.output_path,
+                    width: rendered.hdr.width,
+                    height: rendered.hdr.height,
+                    format: options.format,
+                    engine_used: rendered.engine_used,
+                    backend_used: rendered.backend_used,
+                    gpu_device: rendered.gpu_device,
+                    tone_mapper: options.tone_mapper,
+                    elapsed_ms: rendered.elapsed_ms,
+                },
+            });
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_single_ipc() -> ExitCode {
+    let mut bytes = Vec::new();
+    if let Err(err) = io::stdin().lock().read_to_end(&mut bytes) {
+        emit_error("IPC_IO_ERROR", err.to_string(), Vec::new());
+        return ExitCode::from(1);
+    }
+    let req = match decode_request(&bytes) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_error("IPC_PROTOCOL_ERROR", err.to_string(), Vec::new());
+            return ExitCode::from(1);
+        }
+    };
+    let mut state = SessionState::default();
+    dispatch_request(req, &mut state)
+}
+
+fn run_persistent_session() -> ExitCode {
+    let mut reader = BufReader::new(io::stdin().lock());
+    let mut state = SessionState::default();
+    let mut len_buf = [0u8; 4];
+
+    loop {
+        match reader.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return ExitCode::SUCCESS,
+            Err(err) => {
+                emit_error("SESSION_IO_ERROR", err.to_string(), Vec::new());
+                return ExitCode::from(1);
+            }
+        }
+        let frame_len = u32::from_be_bytes(len_buf) as usize;
+        if frame_len == 0 || frame_len > MAX_SESSION_FRAME_BYTES {
+            emit_error(
+                "SESSION_FRAME_TOO_LARGE",
+                format!("invalid session frame length {frame_len}"),
+                Vec::new(),
+            );
+            return ExitCode::from(1);
+        }
+        let mut payload = vec![0u8; frame_len];
+        if let Err(err) = reader.read_exact(&mut payload) {
+            emit_error("SESSION_IO_ERROR", err.to_string(), Vec::new());
+            return ExitCode::from(1);
+        }
+        match decode_request(&payload) {
+            Ok(req) => {
+                let _ = dispatch_request(req, &mut state);
+            }
+            Err(err) => {
+                emit_error("IPC_PROTOCOL_ERROR", err.to_string(), Vec::new());
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 2 {
+        eprintln!(
+            "prismx-runtime is an internal SDK runtime binary. Please use the Python (`prismx`) or TypeScript (`@prismx/sdk`) SDK."
+        );
+        return ExitCode::from(2);
+    }
+    match args[1].as_str() {
+        "--sdk-ipc" => run_single_ipc(),
+        "--sdk-session" => run_persistent_session(),
+        _ => {
+            eprintln!(
+                "prismx-runtime does not accept raw CLI commands. Use the Python or TypeScript SDK."
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prismx_ir::{GeometrySpec, MaterialSpec, RenderBackend, RenderEngine, RenderStillOptions, SceneObject, ToneMapper, TransformSpec};
+
+    #[test]
+    fn runtime_dispatch_end_to_end_spatial_framing_and_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scene = SceneDocument {
+            width: 160,
+            height: 90,
+            ..Default::default()
+        };
+        scene.materials.insert(
+            "red".into(),
+            MaterialSpec {
+                base_color: [0.9, 0.2, 0.15, 1.0],
+                roughness: 0.4,
+                ..Default::default()
+            },
+        );
+        scene.objects.push(SceneObject {
+            id: "floor".into(),
+            geometry: GeometrySpec::Plane { width: 10.0, depth: 10.0 },
+            material: None,
+            transform: TransformSpec::default(),
+            forward_axis: [0.0, 0.0, 1.0],
+            visible: true,
+            is_static_support: true,
+        });
+        scene.objects.push(SceneObject {
+            id: "hero".into(),
+            geometry: GeometrySpec::Sphere { radius: 0.5, segments: 16, rings: 8 },
+            material: Some("red".into()),
+            transform: TransformSpec {
+                position: [0.0, 0.5, 0.0],
+                ..Default::default()
+            },
+            forward_axis: [0.0, 0.0, 1.0],
+            visible: true,
+            is_static_support: false,
+        });
+
+        let mut state = SessionState::default();
+        let out_png = dir.path().join("frame.png");
+        let code = dispatch_request(
+            ProtocolRequest {
+                magic: "PRMX".into(),
+                version: 1,
+                sdk_name: "test".into(),
+                sdk_version: "0.1.0".into(),
+                command: RuntimeCommand::RenderStill {
+                    scene,
+                    options: RenderStillOptions {
+                        engine: RenderEngine::PathTrace,
+                        backend: RenderBackend::Cpu,
+                        samples: 2,
+                        max_bounces: 3,
+                        seed: 1,
+                        indirect_clamp: 10.0,
+                        tone_mapper: ToneMapper::AgX,
+                        format: OutputFormat::Png,
+                        output_path: out_png.to_string_lossy().into_owned(),
+                    },
+                },
+            },
+            &mut state,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out_png.is_file());
+    }
+}

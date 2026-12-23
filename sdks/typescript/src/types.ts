@@ -1,0 +1,154 @@
+export type RenderBackend = 'auto' | 'gpu' | 'cpu';
+export type RenderEngine = 'raster' | 'path_trace';
+export type ToneMapper = 'agx' | 'aces' | 'linear';
+export type OutputFormat = 'png' | 'exr';
+export type UpAxis = 'y_up' | 'z_up';
+export type AlignAxis = 'x' | 'y' | 'z';
+export type AlignAnchor = 'min' | 'center' | 'max';
+
+export type Vec2 = [number, number];
+export type Vec3 = [number, number, number];
+export type Vec4 = [number, number, number, number];
+
+export interface Diagnostic {
+  path: string;
+  code: string;
+  message: string;
+}
+
+export interface AdapterSummary {
+  name: string;
+  backend: string;
+  device_type: string;
+  vendor: number;
+  device: number;
+  is_hardware: boolean;
+}
+
+export interface HostProbeReport {
+  engine_version: string;
+  protocol_version: number;
+  gpu_available: boolean;
+  gpu_backend: string | null;
+  gpu_device: string | null;
+  gpu_vendor_id: number | null;
+  software_adapter: string | null;
+  adapters: AdapterSummary[];
+  cpu_cores: number;
+  os: string;
+  arch: string;
+}
+
+export interface AssetInspectReport {
+  path: string;
+  format: string;
+  size_m: Vec3;
+  aabb_min: Vec3;
+  aabb_max: Vec3;
+  triangle_count: number;
+  vertex_count: number;
+  node_names: string[];
+  material_names: string[];
+  has_textures: boolean;
+}
+
+export interface CollisionContact {
+  object_a: string;
+  object_b: string;
+  penetration_depth_mm: number;
+  contact_point: Vec3;
+  contact_normal: Vec3;
+}
+
+export type SupportStatus = 'static' | 'resting' | 'floating' | 'sunken' | 'unsupported';
+
+export interface ObjectSpatialSummary {
+  id: string;
+  visible: boolean;
+  is_static_support: boolean;
+  world_aabb_min: Vec3;
+  world_aabb_max: Vec3;
+  size_m: Vec3;
+  center_m: Vec3;
+  volume_m3: number;
+  triangle_count: number;
+  support_id: string | null;
+  vertical_gap_mm: number | null;
+  support_status: SupportStatus;
+  com_over_support: boolean | null;
+}
+
+export interface SpatialRelation {
+  subject_id: string;
+  target_id: string;
+  relation: string;
+  center_distance_m: number;
+  surface_distance_m: number;
+}
+
+export interface SpatialWarning {
+  code: string;
+  severity: string;
+  object_ids: string[];
+  message: string;
+  suggested_delta_y_m: number | null;
+}
+
+export interface SpatialReport {
+  timing_ms: number;
+  object_count: number;
+  objects: ObjectSpatialSummary[];
+  collisions: CollisionContact[];
+  relations: SpatialRelation[];
+  warnings: SpatialWarning[];
+}
+
+export interface OccluderInfo {
+  id: string;
+  occluded_pct: number;
+}
+
+export interface ObjectFramingSummary {
+  id: string;
+  in_frustum: boolean;
+  screen_bbox: [number, number, number, number] | null;
+  clipped_edges: string[];
+  clipped_area_pct: number;
+  frame_coverage_pct: number;
+  visibility_pct: number;
+  occluders: OccluderInfo[];
+  facing_camera_deg: number;
+  distance_to_camera_m: number;
+}
+
+export interface FramingWarning {
+  code: string;
+  severity: string;
+  object_id: string;
+  message: string;
+}
+
+export interface FramingReport {
+  timing_ms: number;
+  resolution: [number, number];
+  ray_grid: [number, number];
+  objects: ObjectFramingSummary[];
+  warnings: FramingWarning[];
+}
+
+export interface RenderStillResult {
+  output_path: string;
+  width: number;
+  height: number;
+  format: OutputFormat;
+  engine_used: RenderEngine;
+  backend_used: string;
+  gpu_device: string | null;
+  tone_mapper: ToneMapper;
+  elapsed_ms: number;
+}
+
+export interface ValidateResult {
+  valid: boolean;
+  diagnostics: Diagnostic[];
+}

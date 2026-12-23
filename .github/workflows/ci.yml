@@ -1,0 +1,67 @@
+name: prismx Cross-Platform CI (macOS / Linux / Windows)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple Silicon Metal + CPU)
+            os: macos-15
+          - name: Linux Headless (Pure CPU / Vulkan)
+            os: ubuntu-24.04
+          - name: Windows (MSVC DX12/Vulkan + CPU)
+            os: windows-latest
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Audit zero-GPL permissive licenses
+        run: python scripts/audit_licenses.py
+
+      - name: Build & test Rust workspace
+        run: |
+          cargo test --workspace -- --nocapture
+          cargo build --release -p prismx-runtime
+
+      - name: Setup Node.js & test TypeScript SDK
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run TypeScript SDK tests & build
+        working-directory: sdks/typescript
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+
+      - name: Run Python SDK tests
+        working-directory: sdks/python
+        run: |
+          python -m pip install -e .
+          python -W error -m unittest discover -s tests -v
