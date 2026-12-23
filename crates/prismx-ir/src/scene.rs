@@ -46,6 +46,14 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn default_denoise_iterations() -> u32 {
+    3
+}
+
+fn default_noise_octaves() -> u32 {
+    4
+}
+
 fn default_base_color() -> [f32; 4] {
     [0.8, 0.8, 0.8, 1.0]
 }
@@ -274,6 +282,49 @@ pub enum LightSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProceduralTextureSpec {
+    Checker {
+        #[serde(default = "default_checker_a")]
+        color_a: [f32; 3],
+        #[serde(default = "default_checker_b")]
+        color_b: [f32; 3],
+        #[serde(default = "default_one")]
+        scale: f32,
+    },
+    Noise {
+        #[serde(default = "default_checker_a")]
+        color_a: [f32; 3],
+        #[serde(default = "default_checker_b")]
+        color_b: [f32; 3],
+        #[serde(default = "default_one")]
+        scale: f32,
+        #[serde(default = "default_noise_octaves")]
+        octaves: u32,
+    },
+    Gradient {
+        #[serde(default = "default_checker_a")]
+        color_a: [f32; 3],
+        #[serde(default = "default_checker_b")]
+        color_b: [f32; 3],
+        #[serde(default = "default_align_axis_y")]
+        axis: AlignAxis,
+    },
+}
+
+fn default_checker_a() -> [f32; 3] {
+    [0.15, 0.15, 0.17]
+}
+
+fn default_checker_b() -> [f32; 3] {
+    [0.85, 0.85, 0.88]
+}
+
+fn default_align_axis_y() -> AlignAxis {
+    AlignAxis::Y
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterialSpec {
     #[serde(default = "default_base_color")]
     pub base_color: [f32; 4],
@@ -290,7 +341,17 @@ pub struct MaterialSpec {
     #[serde(default)]
     pub clearcoat: f32,
     #[serde(default)]
+    pub subsurface: f32,
+    #[serde(default)]
+    pub subsurface_color: Option<[f32; 3]>,
+    #[serde(default)]
+    pub sheen: f32,
+    #[serde(default = "default_white")]
+    pub sheen_tint: [f32; 3],
+    #[serde(default)]
     pub base_color_texture: Option<String>,
+    #[serde(default)]
+    pub procedural_texture: Option<ProceduralTextureSpec>,
 }
 
 impl Default for MaterialSpec {
@@ -303,7 +364,12 @@ impl Default for MaterialSpec {
             ior: default_ior(),
             transmission: 0.0,
             clearcoat: 0.0,
+            subsurface: 0.0,
+            subsurface_color: None,
+            sheen: 0.0,
+            sheen_tint: default_white(),
             base_color_texture: None,
+            procedural_texture: None,
         }
     }
 }
@@ -514,6 +580,10 @@ pub struct RenderStillOptions {
     pub seed: u64,
     #[serde(default = "default_indirect_clamp")]
     pub indirect_clamp: f32,
+    #[serde(default)]
+    pub denoise: bool,
+    #[serde(default = "default_denoise_iterations")]
+    pub denoise_iterations: u32,
     #[serde(default)]
     pub tone_mapper: ToneMapper,
     #[serde(default)]

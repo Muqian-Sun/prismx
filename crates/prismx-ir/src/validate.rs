@@ -1,6 +1,7 @@
 use crate::protocol::Diagnostic;
 use crate::scene::{
-    EnvironmentSpec, GeometrySpec, LightSpec, SceneDocument, SpatialConstraintSpec,
+    EnvironmentSpec, GeometrySpec, LightSpec, ProceduralTextureSpec, SceneDocument,
+    SpatialConstraintSpec,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -128,6 +129,50 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
                 "OUT_OF_RANGE",
                 "ior must be >= 1.0",
             ));
+        }
+        if !(mat.subsurface.is_finite() && (0.0..=1.0).contains(&mat.subsurface)) {
+            diags.push(Diagnostic::new(
+                format!("{p}.subsurface"),
+                "OUT_OF_RANGE",
+                "subsurface must be in [0, 1]",
+            ));
+        }
+        if !(mat.sheen.is_finite() && (0.0..=1.0).contains(&mat.sheen)) {
+            diags.push(Diagnostic::new(
+                format!("{p}.sheen"),
+                "OUT_OF_RANGE",
+                "sheen must be in [0, 1]",
+            ));
+        }
+        if let Some(ptex) = &mat.procedural_texture {
+            match ptex {
+                ProceduralTextureSpec::Checker { scale, .. } => {
+                    if !scale.is_finite() || *scale <= 0.0 {
+                        diags.push(Diagnostic::new(
+                            format!("{p}.procedural_texture.scale"),
+                            "OUT_OF_RANGE",
+                            "procedural checker scale must be > 0",
+                        ));
+                    }
+                }
+                ProceduralTextureSpec::Noise { scale, octaves, .. } => {
+                    if !scale.is_finite() || *scale <= 0.0 {
+                        diags.push(Diagnostic::new(
+                            format!("{p}.procedural_texture.scale"),
+                            "OUT_OF_RANGE",
+                            "procedural noise scale must be > 0",
+                        ));
+                    }
+                    if !(1..=8).contains(octaves) {
+                        diags.push(Diagnostic::new(
+                            format!("{p}.procedural_texture.octaves"),
+                            "OUT_OF_RANGE",
+                            "procedural noise octaves must be in 1..=8",
+                        ));
+                    }
+                }
+                ProceduralTextureSpec::Gradient { .. } => {}
+            }
         }
         if check_files {
             if let Some(tex) = &mat.base_color_texture {
