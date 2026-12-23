@@ -18,7 +18,7 @@ jobs:
       matrix:
         include:
           - name: macOS (Apple Silicon Metal + CPU)
-            os: macos-14
+            os: macos-latest
           - name: Linux Headless (Pure CPU / Vulkan)
             os: ubuntu-24.04
           - name: Windows (MSVC DX12/Vulkan + CPU)
