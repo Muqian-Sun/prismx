@@ -20,6 +20,7 @@ pub struct HdrFrameBuffer {
     pub normal: Option<Vec<[f32; 3]>>,
     pub depth: Option<Vec<f32>>,
     pub object_ids: Option<Vec<u32>>,
+    pub shadow_catcher: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -488,7 +489,28 @@ fn eval_pbr_brdf(
     total
 }
 
-fn eval_direct_lights(
+pub(crate) fn build_shadow_catcher_flags(
+    scene: &SceneDocument,
+    objects: &[ResolvedObject],
+) -> Vec<bool> {
+    let sc_map: HashMap<&str, bool> = scene
+        .objects
+        .iter()
+        .map(|o| (o.id.as_str(), o.is_shadow_catcher))
+        .collect();
+    let mut flags = vec![false; objects.len()];
+    for obj in objects {
+        let base_id = obj.instance_group_id.as_deref().unwrap_or(obj.id.as_str());
+        if let Some(&is_sc) = sc_map.get(obj.id.as_str()).or_else(|| sc_map.get(base_id)) {
+            if obj.index < flags.len() {
+                flags[obj.index] = is_sc;
+            }
+        }
+    }
+    flags
+}
+
+fn eval_direct_lights_mode(
     hit_pos: Vec3,
     n: Vec3,
     v: Vec3,
@@ -497,6 +519,7 @@ fn eval_direct_lights(
     lights: &[LightSpec],
     bvh: &SceneBvh,
     rng: &mut Rng,
+    cast_shadows: bool,
 ) -> Vec3 {
     let mut rad = Vec3::ZERO;
     let origin = hit_pos + n * 1e-4;
@@ -509,9 +532,9 @@ fn eval_direct_lights(
                 intensity,
             } => {
                 let l_dir = (-Vec3::from_array(*direction)).normalize_or_zero();
-                if (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0)
-                    && !bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, 1e5)
-                {
+                let occluded = cast_shadows
+                    && bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, 1e5);
+                if (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0) && !occluded {
                     let li = Vec3::from_array(*color) * *intensity;
                     rad += eval_pbr_brdf(n, v, l_dir, base_color, mat) * li;
                 }
@@ -526,9 +549,9 @@ fn eval_direct_lights(
                 if dist_sq > 1e-6 {
                     let dist = dist_sq.sqrt();
                     let l_dir = to_l / dist;
-                    if (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0)
-                        && !bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, dist - 1e-4)
-                    {
+                    let occluded = cast_shadows
+                        && bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, dist - 1e-4);
+                    if (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0) && !occluded {
                         let li = Vec3::from_array(*color) * (*intensity / dist_sq);
                         rad += eval_pbr_brdf(n, v, l_dir, base_color, mat) * li;
                     }
@@ -552,11 +575,11 @@ fn eval_direct_lights(
                     let cos_ang = (-l_dir).dot(spot_axis);
                     let cos_inner = inner_cone_deg.to_radians().cos();
                     let cos_outer = outer_cone_deg.to_radians().cos();
-                    let falloff = ((cos_ang - cos_outer) / (cos_inner - cos_outer).max(1e-5)).clamp(0.0, 1.0);
-                    if falloff > 0.0
-                        && (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0)
-                        && !bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, dist - 1e-4)
-                    {
+                    let falloff =
+                        ((cos_ang - cos_outer) / (cos_inner - cos_outer).max(1e-5)).clamp(0.0, 1.0);
+                    let occluded = cast_shadows
+                        && bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, dist - 1e-4);
+                    if falloff > 0.0 && (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0) && !occluded {
                         let li = Vec3::from_array(*color) * ((*intensity * falloff) / dist_sq);
                         rad += eval_pbr_brdf(n, v, l_dir, base_color, mat) * li;
                     }
@@ -584,10 +607,9 @@ fn eval_direct_lights(
                     let dist = dist_sq.sqrt();
                     let l_dir = to_l / dist;
                     let cos_l = (-l_dir).dot(normal_l);
-                    if cos_l > 0.0
-                        && (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0)
-                        && !bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, dist - 1e-4)
-                    {
+                    let occluded = cast_shadows
+                        && bvh.intersect_any(origin.to_array(), l_dir.to_array(), 1e-4, dist - 1e-4);
+                    if cos_l > 0.0 && (n.dot(l_dir) > 0.0 || mat.subsurface > 0.0) && !occluded {
                         let area = (*width) * (*height);
                         let li = Vec3::from_array(*color) * (*intensity * area * cos_l / dist_sq);
                         rad += eval_pbr_brdf(n, v, l_dir, base_color, mat) * li;
@@ -600,11 +622,57 @@ fn eval_direct_lights(
     rad
 }
 
+fn eval_direct_lights(
+    hit_pos: Vec3,
+    n: Vec3,
+    v: Vec3,
+    base_color: Vec3,
+    mat: &RenderMaterial,
+    lights: &[LightSpec],
+    bvh: &SceneBvh,
+    rng: &mut Rng,
+) -> Vec3 {
+    eval_direct_lights_mode(hit_pos, n, v, base_color, mat, lights, bvh, rng, true)
+}
+
+#[inline]
+fn bt709_lum(c: Vec3) -> f32 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+fn compute_shadow_alpha_at(
+    hit_pos: Vec3,
+    shading_n: Vec3,
+    v: Vec3,
+    albedo: Vec3,
+    mat: &RenderMaterial,
+    lights: &[LightSpec],
+    bvh: &SceneBvh,
+    rng: &mut Rng,
+) -> f32 {
+    if lights.is_empty() {
+        return 0.0;
+    }
+    let mut rng_lit = *rng;
+    let lit = eval_direct_lights_mode(hit_pos, shading_n, v, albedo, mat, lights, bvh, &mut rng_lit, true);
+    let mut rng_unocc = *rng;
+    let unocc =
+        eval_direct_lights_mode(hit_pos, shading_n, v, albedo, mat, lights, bvh, &mut rng_unocc, false);
+    *rng = rng_lit;
+    let lu = bt709_lum(unocc);
+    if lu > 1e-5 {
+        (1.0 - bt709_lum(lit) / lu).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 struct PrimaryHitSample {
     albedo: [f32; 3],
     normal: [f32; 3],
     depth: f32,
     object_id: u32,
+    shadow_alpha: f32,
 }
 
 fn trace_path(
@@ -614,6 +682,7 @@ fn trace_path(
     bvh: &SceneBvh,
     materials: &[RenderMaterial],
     obj_mats: &[u32],
+    shadow_catchers: &[bool],
     env_map: Option<&EnvMap>,
     max_bounces: u32,
     indirect_clamp: f32,
@@ -628,6 +697,7 @@ fn trace_path(
         normal: [0.0, 0.0, 0.0],
         depth: scene.camera.far,
         object_id: u32::MAX,
+        shadow_alpha: 0.0,
     };
 
     let bounces = if fast_raster { 1 } else { max_bounces.max(1) };
@@ -681,6 +751,28 @@ fn trace_path(
         }
 
         let v = -ray_dir;
+
+        if bounce == 0
+            && shadow_catchers
+                .get(hit.object_idx as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            let sc_alpha = compute_shadow_alpha_at(
+                hit_pos,
+                shading_n,
+                v,
+                albedo,
+                mat,
+                &scene.lights,
+                bvh,
+                rng,
+            );
+            gbuf.shadow_alpha = sc_alpha;
+            if matches!(scene.environment, EnvironmentSpec::Transparent) {
+                return ([0.0, 0.0, 0.0, sc_alpha], gbuf);
+            }
+        }
 
         // Refractive dielectric path
         if mat.transmission > 0.01 && rng.next_f32() < mat.transmission {
@@ -856,6 +948,8 @@ pub fn render_cpu(
     let (materials, obj_mats, mat_map) = build_material_table(scene, objects)?;
     let bvh = prismx_geom::build_world_bvh(objects, &mat_map);
     let env_map = resolve_scene_env(scene, cache)?;
+    let shadow_catchers = build_shadow_catcher_flags(scene, objects);
+    let has_shadow_catcher = shadow_catchers.iter().any(|&v| v);
 
     let cam_pos = Vec3::from_array(scene.camera.position);
     let cam_target = Vec3::from_array(scene.camera.target);
@@ -882,6 +976,7 @@ pub fn render_cpu(
         ty: u32,
         rgba: Vec<[f32; 4]>,
         gbuf: Vec<PrimaryHitSample>,
+        sc: Vec<f32>,
     }
 
     let tile_outputs: Vec<TileOut> = tile_coords
@@ -899,10 +994,16 @@ pub fn render_cpu(
             } else {
                 Vec::new()
             };
+            let mut tile_sc = if has_shadow_catcher {
+                Vec::with_capacity((tw * th) as usize)
+            } else {
+                Vec::new()
+            };
 
             for y in y0..y1 {
                 for x in x0..x1 {
                     let mut sum = [0.0f32; 4];
+                    let mut sum_sc = 0.0f32;
                     let mut first_gbuf = None;
                     for s in 0..spp {
                         let mut rng = Rng::from_pixel(seed, x, y, s);
@@ -933,12 +1034,14 @@ pub fn render_cpu(
                             &bvh,
                             &materials,
                             &obj_mats,
+                            &shadow_catchers,
                             env_map.as_deref(),
                             max_bounces,
                             indirect_clamp,
                             fast_raster,
                             &mut rng,
                         );
+                        sum_sc += ghit.shadow_alpha;
                         if first_gbuf.is_none() {
                             first_gbuf = Some(ghit);
                         }
@@ -949,6 +1052,9 @@ pub fn render_cpu(
                     }
                     let inv = 1.0 / spp as f32;
                     tile_px.push([sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv]);
+                    if has_shadow_catcher {
+                        tile_sc.push(sum_sc * inv);
+                    }
                     if with_gbuffer {
                         tile_gbuf.push(first_gbuf.unwrap());
                     }
@@ -959,6 +1065,7 @@ pub fn render_cpu(
                 ty,
                 rgba: tile_px,
                 gbuf: tile_gbuf,
+                sc: tile_sc,
             }
         })
         .collect();
@@ -969,6 +1076,11 @@ pub fn render_cpu(
     let mut g_normal = if with_gbuffer { Some(vec![[0.0f32; 3]; total_px]) } else { None };
     let mut g_depth = if with_gbuffer { Some(vec![0.0f32; total_px]) } else { None };
     let mut g_obj = if with_gbuffer { Some(vec![u32::MAX; total_px]) } else { None };
+    let mut g_sc = if has_shadow_catcher {
+        Some(vec![0.0f32; total_px])
+    } else {
+        None
+    };
 
     for t in tile_outputs {
         let x0 = t.tx * TILE;
@@ -980,6 +1092,11 @@ pub fn render_cpu(
             let dst_start = ((y0 + dy) * width + x0) as usize;
             rgba[dst_start..dst_start + tw as usize]
                 .copy_from_slice(&t.rgba[src_start..src_start + tw as usize]);
+            if has_shadow_catcher {
+                let sc_buf = g_sc.as_mut().unwrap();
+                sc_buf[dst_start..dst_start + tw as usize]
+                    .copy_from_slice(&t.sc[src_start..src_start + tw as usize]);
+            }
             if with_gbuffer {
                 let alb = g_albedo.as_mut().unwrap();
                 let nrm = g_normal.as_mut().unwrap();
@@ -1006,5 +1123,168 @@ pub fn render_cpu(
         normal: g_normal,
         depth: g_depth,
         object_ids: g_obj,
+        shadow_catcher: g_sc,
     })
+}
+
+pub(crate) fn populate_primary_aovs_and_shadow_catcher(
+    scene: &SceneDocument,
+    objects: &[ResolvedObject],
+    hdr: &mut HdrFrameBuffer,
+    need_gbuffer: bool,
+    need_shadow_catcher: bool,
+) -> Result<(), RenderError> {
+    let have_gbuf = hdr.albedo.is_some()
+        && hdr.normal.is_some()
+        && hdr.depth.is_some()
+        && hdr.object_ids.is_some();
+    let have_sc = !need_shadow_catcher || hdr.shadow_catcher.is_some();
+    if (!need_gbuffer || have_gbuf) && have_sc {
+        return Ok(());
+    }
+
+    let w = hdr.width;
+    let h = hdr.height;
+    let total_px = (w as usize) * (h as usize);
+    let (materials, obj_mats, mat_map) = build_material_table(scene, objects)?;
+    let bvh = prismx_geom::build_world_bvh(objects, &mat_map);
+    let shadow_catchers = build_shadow_catcher_flags(scene, objects);
+    let transparent_env = matches!(scene.environment, EnvironmentSpec::Transparent);
+    let composite_sc = need_shadow_catcher && hdr.shadow_catcher.is_none();
+    let area_light_present = scene
+        .lights
+        .iter()
+        .any(|l| matches!(l, LightSpec::Area { .. }));
+    let sc_samples = if area_light_present { 4u32 } else { 1u32 };
+
+    let cam_pos = Vec3::from_array(scene.camera.position);
+    let cam_target = Vec3::from_array(scene.camera.target);
+    let cam_up_hint = Vec3::from_array(scene.camera.up).normalize_or_zero();
+    let forward = (cam_target - cam_pos).normalize_or_zero();
+    let right = forward.cross(cam_up_hint).normalize_or_zero();
+    let up = right.cross(forward).normalize_or_zero();
+    let aspect = w as f32 / h.max(1) as f32;
+    let (fov_y_deg, _, _) = resolve_camera_optics(&scene.camera, objects);
+    let tan_half_fov = (fov_y_deg.to_radians() * 0.5).tan();
+
+    let rows: Vec<Vec<(PrimaryHitSample, bool)>> = (0..h)
+        .into_par_iter()
+        .map(|y| {
+            let mut row = Vec::with_capacity(w as usize);
+            let v_ndc = 1.0 - ((y as f32 + 0.5) / h as f32) * 2.0;
+            for x in 0..w {
+                let u_ndc = ((x as f32 + 0.5) / w as f32) * 2.0 - 1.0;
+                let ray_dir = (forward
+                    + right * (u_ndc * tan_half_fov * aspect)
+                    + up * (v_ndc * tan_half_fov))
+                    .normalize();
+                let Some(hit) = bvh.intersect_closest(
+                    cam_pos.to_array(),
+                    ray_dir.to_array(),
+                    scene.camera.near,
+                    scene.camera.far,
+                ) else {
+                    row.push((
+                        PrimaryHitSample {
+                            albedo: [0.0, 0.0, 0.0],
+                            normal: [0.0, 0.0, 0.0],
+                            depth: scene.camera.far,
+                            object_id: u32::MAX,
+                            shadow_alpha: 0.0,
+                        },
+                        false,
+                    ));
+                    continue;
+                };
+
+                let hit_pos = cam_pos + ray_dir * hit.t;
+                let geom_n = Vec3::from_array(hit.geom_normal).normalize_or_zero();
+                let mut shading_n = Vec3::from_array(hit.shading_normal).normalize_or_zero();
+                if ray_dir.dot(geom_n) >= 0.0 {
+                    shading_n = -shading_n;
+                }
+                let mat_idx = obj_mats.get(hit.object_idx as usize).copied().unwrap_or(0) as usize;
+                let mat = materials.get(mat_idx).unwrap_or(&materials[0]);
+                let (mut albedo_arr, _) = mat.sample_albedo(hit.uv);
+                if let Some(proc_spec) = &mat.procedural {
+                    let pc = eval_procedural_color(proc_spec, hit_pos);
+                    albedo_arr = [albedo_arr[0] * pc[0], albedo_arr[1] * pc[1], albedo_arr[2] * pc[2]];
+                }
+                let is_sc = shadow_catchers
+                    .get(hit.object_idx as usize)
+                    .copied()
+                    .unwrap_or(false);
+                let sc_alpha = if composite_sc && is_sc {
+                    let v = -ray_dir;
+                    let albedo_vec = Vec3::from_array(albedo_arr);
+                    let mut sum_sa = 0.0f32;
+                    for s in 0..sc_samples {
+                        let mut rng = Rng::from_pixel(17, x, y, s);
+                        sum_sa += compute_shadow_alpha_at(
+                            hit_pos,
+                            shading_n,
+                            v,
+                            albedo_vec,
+                            mat,
+                            &scene.lights,
+                            &bvh,
+                            &mut rng,
+                        );
+                    }
+                    sum_sa / sc_samples as f32
+                } else {
+                    0.0
+                };
+                row.push((
+                    PrimaryHitSample {
+                        albedo: albedo_arr,
+                        normal: shading_n.to_array(),
+                        depth: hit.t,
+                        object_id: hit.object_idx,
+                        shadow_alpha: sc_alpha,
+                    },
+                    is_sc,
+                ));
+            }
+            row
+        })
+        .collect();
+
+    if need_gbuffer && !have_gbuf {
+        let mut g_alb = vec![[0.0f32; 3]; total_px];
+        let mut g_nrm = vec![[0.0f32; 3]; total_px];
+        let mut g_dep = vec![scene.camera.far; total_px];
+        let mut g_oid = vec![u32::MAX; total_px];
+        for (y, row) in rows.iter().enumerate() {
+            for (x, (sample, _)) in row.iter().enumerate() {
+                let idx = y * (w as usize) + x;
+                g_alb[idx] = sample.albedo;
+                g_nrm[idx] = sample.normal;
+                g_dep[idx] = sample.depth;
+                g_oid[idx] = sample.object_id;
+            }
+        }
+        hdr.albedo = Some(g_alb);
+        hdr.normal = Some(g_nrm);
+        hdr.depth = Some(g_dep);
+        hdr.object_ids = Some(g_oid);
+    }
+
+    if composite_sc {
+        let mut sc_buf = vec![0.0f32; total_px];
+        for (y, row) in rows.iter().enumerate() {
+            for (x, (sample, is_sc)) in row.iter().enumerate() {
+                let idx = y * (w as usize) + x;
+                if *is_sc {
+                    sc_buf[idx] = sample.shadow_alpha;
+                    if transparent_env {
+                        hdr.rgba[idx] = [0.0, 0.0, 0.0, sample.shadow_alpha];
+                    }
+                }
+            }
+        }
+        hdr.shadow_catcher = Some(sc_buf);
+    }
+
+    Ok(())
 }

@@ -5,8 +5,15 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+prismx-ir.workspace = true
 exr.workspace = true
 image.workspace = true
+openh264.workspace = true
+muxide.workspace = true
+vp8-encoder.workspace = true
+webm-muxer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

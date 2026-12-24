@@ -10,6 +10,7 @@ from ._runtime import PrismxSession, _invoke_engine
 from .types import (
     AlignAnchor,
     AlignAxis,
+    AovPass,
     AssetInspectReport,
     BakePhysicsReport,
     CsgOp,
@@ -22,6 +23,7 @@ from .types import (
     RenderBackend,
     RenderEngine,
     RenderStillResult,
+    RenderVideoResult,
     RigidBodyType,
     SettleReport,
     SpatialReport,
@@ -29,7 +31,47 @@ from .types import (
     ToneMapper,
     UpAxis,
     ValidateResult,
+    VideoFormat,
 )
+
+
+class PreviewHandle:
+    """Handle to a running local read-only browser preview HTTP server."""
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        host: str,
+        port: int,
+        session: PrismxSession,
+        owns_session: bool,
+    ) -> None:
+        self.url = url
+        self.host = host
+        self.port = port
+        self._session = session
+        self._owns_session = owns_session
+        self._closed = False
+
+    def stop(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            _invoke_engine({"op": "stop_preview"}, session=self._session)
+        finally:
+            if self._owns_session:
+                self._session.close()
+
+    def close(self) -> None:
+        self.stop()
+
+    def __enter__(self) -> PreviewHandle:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
 
 
 def probe(*, session: PrismxSession | None = None) -> HostProbeReport:
@@ -382,6 +424,7 @@ class Scene:
         forward_axis: Sequence[float] = (0.0, 0.0, 1.0),
         visible: bool = True,
         is_static_support: bool = False,
+        is_shadow_catcher: bool = False,
         instances: Sequence[dict[str, Any]] | None = None,
         array_pattern: dict[str, Any] | None = None,
         rigid_body: dict[str, Any] | None = None,
@@ -402,6 +445,7 @@ class Scene:
                 "forward_axis": [float(v) for v in forward_axis],
                 "visible": bool(visible),
                 "is_static_support": bool(is_static_support),
+                "is_shadow_catcher": bool(is_shadow_catcher),
                 "instances": list(instances) if instances else [],
                 "array_pattern": dict(array_pattern) if array_pattern is not None else None,
                 "rigid_body": dict(rigid_body) if rigid_body is not None else None,
@@ -411,6 +455,13 @@ class Scene:
             }
         )
         return self
+
+    def set_shadow_catcher(self, object_id: str, enabled: bool = True) -> Scene:
+        for obj in self.objects:
+            if obj["id"] == object_id:
+                obj["is_shadow_catcher"] = bool(enabled)
+                return self
+        raise ValueError(f"unknown object '{object_id}'")
 
     def set_rigid_body(
         self,
@@ -705,6 +756,7 @@ class Scene:
         scale: Sequence[float] = (1.0, 1.0, 1.0),
         visible: bool = True,
         is_static_support: bool = True,
+        is_shadow_catcher: bool = False,
     ) -> Scene:
         return self._add_object(
             object_id,
@@ -715,6 +767,7 @@ class Scene:
             scale=scale,
             visible=visible,
             is_static_support=is_static_support,
+            is_shadow_catcher=is_shadow_catcher,
         )
 
     def add_cone(
@@ -1233,6 +1286,10 @@ class Scene:
         frame: int | None = None,
         motion_blur_subframes: int = 1,
         output_format: OutputFormat | None = None,
+        aovs: Sequence[AovPass] = (),
+        aov_dir: str | Path | None = None,
+        write_manifest: bool = False,
+        depth_max_m: float | None = None,
         session: PrismxSession | None = None,
     ) -> RenderStillResult:
         out = Path(output_path)
@@ -1261,8 +1318,114 @@ class Scene:
                     "frame": int(frame) if frame is not None else None,
                     "motion_blur_subframes": int(motion_blur_subframes),
                     "format": fmt,
+                    "aovs": list(aovs),
+                    "aov_dir": str(Path(aov_dir)) if aov_dir is not None else None,
+                    "write_manifest": bool(write_manifest),
+                    "depth_max_m": float(depth_max_m) if depth_max_m is not None else None,
                     "output_path": str(out),
                 },
             },
             session=session,
         )
+
+    def render_video(
+        self,
+        output_path: str | Path,
+        *,
+        format: VideoFormat | None = None,
+        engine: RenderEngine = "raster",
+        backend: RenderBackend = "auto",
+        samples: int = 16,
+        max_bounces: int = 4,
+        seed: int = 0,
+        indirect_clamp: float = 10.0,
+        tone_mapper: ToneMapper = "agx",
+        denoise: bool = False,
+        denoise_iterations: int = 3,
+        motion_blur_subframes: int = 1,
+        start_frame: int = 0,
+        end_frame: int | None = None,
+        fps: float | None = None,
+        bitrate_kbps: int = 4000,
+        aovs: Sequence[AovPass] = (),
+        aov_format: OutputFormat = "png",
+        aov_dir: str | Path | None = None,
+        write_manifest: bool = False,
+        depth_max_m: float | None = None,
+        ffmpeg_path: str | Path | None = None,
+        session: PrismxSession | None = None,
+    ) -> RenderVideoResult:
+        out = Path(output_path)
+        vid_fmt: VideoFormat
+        if format is not None:
+            vid_fmt = format
+        elif out.suffix.lower() == ".webm":
+            vid_fmt = "webm"
+        else:
+            vid_fmt = "mp4"
+        return _invoke_engine(  # type: ignore[return-value]
+            {
+                "op": "render_video",
+                "scene": self.to_ir(),
+                "options": {
+                    "engine": engine,
+                    "backend": backend,
+                    "samples": int(samples),
+                    "max_bounces": int(max_bounces),
+                    "seed": int(seed),
+                    "indirect_clamp": float(indirect_clamp),
+                    "tone_mapper": tone_mapper,
+                    "denoise": bool(denoise),
+                    "denoise_iterations": int(denoise_iterations),
+                    "motion_blur_subframes": int(motion_blur_subframes),
+                    "format": vid_fmt,
+                    "output_path": str(out),
+                    "start_frame": int(start_frame),
+                    "end_frame": int(end_frame) if end_frame is not None else None,
+                    "fps": float(fps) if fps is not None else None,
+                    "bitrate_kbps": int(bitrate_kbps),
+                    "aovs": list(aovs),
+                    "aov_format": aov_format,
+                    "aov_dir": str(Path(aov_dir)) if aov_dir is not None else None,
+                    "write_manifest": bool(write_manifest),
+                    "depth_max_m": float(depth_max_m) if depth_max_m is not None else None,
+                    "ffmpeg_path": str(ffmpeg_path) if ffmpeg_path is not None else None,
+                },
+            },
+            session=session,
+        )
+
+    def preview(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        engine: RenderEngine = "raster",
+        backend: RenderBackend = "auto",
+        session: PrismxSession | None = None,
+    ) -> PreviewHandle:
+        owns = session is None
+        sess = session if session is not None else PrismxSession()
+        try:
+            info = _invoke_engine(
+                {
+                    "op": "start_preview",
+                    "scene": self.to_ir(),
+                    "host": str(host),
+                    "port": int(port),
+                    "engine": engine,
+                    "backend": backend,
+                },
+                session=sess,
+            )
+            return PreviewHandle(
+                url=str(info["url"]),
+                host=str(info["host"]),
+                port=int(info["port"]),
+                session=sess,
+                owns_session=owns,
+            )
+        except Exception:
+            if owns:
+                sess.close()
+            raise

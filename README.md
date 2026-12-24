@@ -13,12 +13,13 @@
 2. **Procedural Modeling, Pure-Rust CSG & Animation**:
    - Native procedural builders (`Extrude` w/ holes & bevels, `Lathe`, `Sweep`, `BevelBox`, `Text3D` via `ttf-parser` + `fontdb`), pure-Rust `manifold-rust` CSG booleans (`union` / `difference` / `intersection`), glTF skeletal skinning & morph targets, and hardware-instanced `Linear` / `Grid` / `Radial` array patterns.
    - Declarative constraints (`place_on`, `align_to`, `face_toward`), keyframed curves (`linear`, `ease_*`, `step`, `cubic_bezier`), `camera_orbit`, Centripetal Catmull-Rom `camera_spline`, and deterministic `rapier3d` rigid-body `settle()` & `bake_physics()`.
-3. **Dual-Track Rendering + Physical Camera + Explicit Hardware Policy**:
+3. **Dual-Track Rendering, Physical Camera & Multi-Pass AOV Export**:
    - Hardware GPU PBR Rasterizer (`wgpu` across macOS Metal, Linux Vulkan, Windows DX12/Vulkan) with instanced draw calls, directional shadow maps, layered PBR (clearcoat, subsurface, sheen, procedural textures), HDRI IBL, and Troy Sobotka **AgX** / ACES tone mapping.
-   - CPU (`rayon` + `obvhs` BVH2) and GPU compute Monte Carlo Path Tracer with Next Event Estimation, glass refraction (`ior`/`transmission`), À-Trous SVGF denoiser, physical lens thin-lens DoF (`focal_length_mm`, `f_stop`, `focus_target_id`), shutter motion blur, and linear HDR **OpenEXR** + **PNG** output.
+   - CPU (`rayon` + `obvhs` BVH2) and GPU compute Monte Carlo Path Tracer with Next Event Estimation, glass refraction (`ior`/`transmission`), À-Trous SVGF denoiser, physical lens thin-lens DoF (`focal_length_mm`, `f_stop`, `focus_target_id`), shutter motion blur, and **zero-node AOV passes** (`beauty`, `alpha`, `shadow_catcher`, `depth`, `normal`, `object_id`) + `framex_manifest.json` handoff.
+   - Built-in Zero-GPL video/image exporters (**H.264 MP4** via `openh264` + `muxide`, **VP8 WebM / WebM+Alpha** via `vp8-encoder`, **8/16-bit PNG** & **linear HDR OpenEXR** sequences, plus optional external FFmpeg sidecar pipelines) and local read-only interactive `preview()` viewport.
    - `backend="gpu"` never silently falls back to CPU when no hardware GPU exists.
 4. **Zero-GPL Commercial-Safe Dependency Chain**:
-   - Audited with `deny.toml` and `scripts/audit_licenses.py` (0 GPL / AGPL / LGPL transitive dependencies).
+   - Audited with `deny.toml` and `scripts/audit_licenses.py` (0 GPL / AGPL / LGPL transitive dependencies), distributed as self-contained Python wheels and npm packages bundling `prismx-runtime`.
 
 ## Quickstart (Python)
 

@@ -3,6 +3,7 @@ import { invokeEngine, PrismxSession } from './runtime.js';
 import type {
   AlignAnchor,
   AlignAxis,
+  AovPass,
   AssetInspectReport,
   BakePhysicsReport,
   CsgOp,
@@ -11,10 +12,12 @@ import type {
   HostProbeReport,
   LightingReport,
   OutputFormat,
+  PreviewInfo,
   ProceduralTextureSpec,
   RenderBackend,
   RenderEngine,
   RenderStillResult,
+  RenderVideoResult,
   RigidBodyType,
   SettleReport,
   SpatialReport,
@@ -25,7 +28,41 @@ import type {
   Vec2,
   Vec3,
   Vec4,
+  VideoFormat,
 } from './types.js';
+
+export class PreviewHandle {
+  readonly url: string;
+  readonly host: string;
+  readonly port: number;
+  private readonly session: PrismxSession;
+  private readonly ownsSession: boolean;
+  private closed = false;
+
+  constructor(info: PreviewInfo, session: PrismxSession, ownsSession: boolean) {
+    this.url = info.url;
+    this.host = info.host;
+    this.port = info.port;
+    this.session = session;
+    this.ownsSession = ownsSession;
+  }
+
+  async stop(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      await invokeEngine({ op: 'stop_preview' }, { session: this.session });
+    } finally {
+      if (this.ownsSession) {
+        await this.session.close();
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.stop();
+  }
+}
 
 export async function probe(options?: { session?: PrismxSession }): Promise<HostProbeReport> {
   return invokeEngine<HostProbeReport>({ op: 'probe' }, options);
@@ -58,6 +95,7 @@ export interface TransformInput {
   forwardAxis?: Vec3;
   visible?: boolean;
   isStaticSupport?: boolean;
+  isShadowCatcher?: boolean;
   material?: string;
   instances?: Array<Record<string, unknown>>;
   arrayPattern?: Record<string, unknown> | null;
@@ -368,6 +406,7 @@ export class Scene {
       forward_axis: opts?.forwardAxis ?? [0.0, 0.0, 1.0],
       visible: opts?.visible ?? true,
       is_static_support: opts?.isStaticSupport ?? false,
+      is_shadow_catcher: opts?.isShadowCatcher ?? false,
       instances: opts?.instances ?? [],
       array_pattern: opts?.arrayPattern ?? null,
       rigid_body: opts?.rigidBody ?? null,
@@ -375,6 +414,13 @@ export class Scene {
       animation_time_s: opts?.animationTimeS ?? null,
       morph_weights: opts?.morphWeights ?? [],
     });
+    return this;
+  }
+
+  setShadowCatcher(objectId: string, enabled = true): this {
+    const obj = this.objects.find((o) => o.id === objectId);
+    if (!obj) throw new Error(`unknown object '${objectId}'`);
+    obj.is_shadow_catcher = enabled;
     return this;
   }
 
@@ -990,6 +1036,10 @@ export class Scene {
       frame?: number | null;
       motionBlurSubframes?: number;
       format?: OutputFormat;
+      aovs?: AovPass[];
+      aovDir?: string | null;
+      writeManifest?: boolean;
+      depthMaxM?: number | null;
       session?: PrismxSession;
     },
   ): Promise<RenderStillResult> {
@@ -1013,10 +1063,106 @@ export class Scene {
           frame: opts?.frame ?? null,
           motion_blur_subframes: opts?.motionBlurSubframes ?? 1,
           format,
+          aovs: opts?.aovs ?? [],
+          aov_dir: opts?.aovDir ?? null,
+          write_manifest: opts?.writeManifest ?? false,
+          depth_max_m: opts?.depthMaxM ?? null,
           output_path: outputPath,
         },
       },
       { session: opts?.session },
     );
+  }
+
+  async renderVideo(
+    outputPath: string,
+    opts?: {
+      format?: VideoFormat;
+      engine?: RenderEngine;
+      backend?: RenderBackend;
+      samples?: number;
+      maxBounces?: number;
+      seed?: number;
+      indirectClamp?: number;
+      toneMapper?: ToneMapper;
+      denoise?: boolean;
+      denoiseIterations?: number;
+      motionBlurSubframes?: number;
+      startFrame?: number;
+      endFrame?: number | null;
+      fps?: number | null;
+      bitrateKbps?: number;
+      aovs?: AovPass[];
+      aovFormat?: OutputFormat;
+      aovDir?: string | null;
+      writeManifest?: boolean;
+      depthMaxM?: number | null;
+      ffmpegPath?: string | null;
+      session?: PrismxSession;
+    },
+  ): Promise<RenderVideoResult> {
+    const ext = path.extname(outputPath).toLowerCase();
+    const format: VideoFormat = opts?.format ?? (ext === '.webm' ? 'webm' : 'mp4');
+    return invokeEngine<RenderVideoResult>(
+      {
+        op: 'render_video',
+        scene: this.toIr(),
+        options: {
+          engine: opts?.engine ?? 'raster',
+          backend: opts?.backend ?? 'auto',
+          samples: opts?.samples ?? 16,
+          max_bounces: opts?.maxBounces ?? 4,
+          seed: opts?.seed ?? 0,
+          indirect_clamp: opts?.indirectClamp ?? 10.0,
+          tone_mapper: opts?.toneMapper ?? 'agx',
+          denoise: opts?.denoise ?? false,
+          denoise_iterations: opts?.denoiseIterations ?? 3,
+          motion_blur_subframes: opts?.motionBlurSubframes ?? 1,
+          format,
+          output_path: outputPath,
+          start_frame: opts?.startFrame ?? 0,
+          end_frame: opts?.endFrame ?? null,
+          fps: opts?.fps ?? null,
+          bitrate_kbps: opts?.bitrateKbps ?? 4000,
+          aovs: opts?.aovs ?? [],
+          aov_format: opts?.aovFormat ?? 'png',
+          aov_dir: opts?.aovDir ?? null,
+          write_manifest: opts?.writeManifest ?? false,
+          depth_max_m: opts?.depthMaxM ?? null,
+          ffmpeg_path: opts?.ffmpegPath ?? null,
+        },
+      },
+      { session: opts?.session },
+    );
+  }
+
+  async preview(opts?: {
+    host?: string;
+    port?: number;
+    engine?: RenderEngine;
+    backend?: RenderBackend;
+    session?: PrismxSession;
+  }): Promise<PreviewHandle> {
+    const owns = !opts?.session;
+    const session = opts?.session ?? new PrismxSession();
+    try {
+      const info = await invokeEngine<PreviewInfo>(
+        {
+          op: 'start_preview',
+          scene: this.toIr(),
+          host: opts?.host ?? '127.0.0.1',
+          port: opts?.port ?? 0,
+          engine: opts?.engine ?? 'raster',
+          backend: opts?.backend ?? 'auto',
+        },
+        { session },
+      );
+      return new PreviewHandle(info, session, owns);
+    } catch (err) {
+      if (owns) {
+        await session.close();
+      }
+      throw err;
+    }
   }
 }

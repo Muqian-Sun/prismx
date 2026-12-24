@@ -1,9 +1,13 @@
-use crate::scene::{RenderBackend, RenderStillOptions, SceneDocument, UpAxis};
+use crate::scene::{RenderBackend, RenderEngine, RenderStillOptions, RenderVideoOptions, SceneDocument, UpAxis};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const PROTOCOL_MAGIC: &[u8; 4] = b"PRMX";
 pub const PROTOCOL_VERSION: u32 = 1;
+
+fn default_preview_host() -> String {
+    "127.0.0.1".to_string()
+}
 
 fn default_ray_grid_w() -> u32 {
     160
@@ -142,6 +146,22 @@ pub enum RuntimeCommand {
         scene: SceneDocument,
         options: RenderStillOptions,
     },
+    RenderVideo {
+        scene: SceneDocument,
+        options: RenderVideoOptions,
+    },
+    StartPreview {
+        scene: SceneDocument,
+        #[serde(default = "default_preview_host")]
+        host: String,
+        #[serde(default)]
+        port: u16,
+        #[serde(default)]
+        engine: RenderEngine,
+        #[serde(default)]
+        backend: RenderBackend,
+    },
+    StopPreview,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +214,38 @@ mod tests {
         buf.extend_from_slice(&rmp_serde::to_vec_named(&req).unwrap());
         let decoded = decode_request(&buf).unwrap();
         assert_eq!(decoded.version, 1);
+
+        let req_vid = ProtocolRequest {
+            magic: "PRMX".into(),
+            version: PROTOCOL_VERSION,
+            sdk_name: "prismx-ts".into(),
+            sdk_version: "0.1.0".into(),
+            command: RuntimeCommand::RenderVideo {
+                scene: SceneDocument::default(),
+                options: RenderVideoOptions::default(),
+            },
+        };
+        let mut vbuf = PROTOCOL_MAGIC.to_vec();
+        vbuf.extend_from_slice(&rmp_serde::to_vec_named(&req_vid).unwrap());
+        let dec_vid = decode_request(&vbuf).unwrap();
+        assert!(matches!(dec_vid.command, RuntimeCommand::RenderVideo { .. }));
+
+        let req_prev = ProtocolRequest {
+            magic: "PRMX".into(),
+            version: PROTOCOL_VERSION,
+            sdk_name: "prismx-py".into(),
+            sdk_version: "0.1.0".into(),
+            command: RuntimeCommand::StartPreview {
+                scene: SceneDocument::default(),
+                host: "127.0.0.1".into(),
+                port: 0,
+                engine: RenderEngine::Raster,
+                backend: RenderBackend::Auto,
+            },
+        };
+        let mut pbuf = PROTOCOL_MAGIC.to_vec();
+        pbuf.extend_from_slice(&rmp_serde::to_vec_named(&req_prev).unwrap());
+        assert!(matches!(decode_request(&pbuf).unwrap().command, RuntimeCommand::StartPreview { .. }));
     }
 
     #[test]

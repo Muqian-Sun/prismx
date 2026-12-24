@@ -147,6 +147,103 @@ test('warm PrismxSession runs spatial -> placeOn -> framing -> renderStill clean
       session,
     });
     assert.ok(fs.statSync(mbPng).size > 1000);
+
+    // M3: Negative odd-dimension video & missing sidecar, plus AOVs + 16-bit PNG + MP4/WebM+Alpha + Preview
+    const oddScene = new Scene({ width: 161, height: 90 });
+    oddScene.addBox('b');
+    await assert.rejects(
+      () => oddScene.renderVideo(path.join(tmpDir, 'odd.mp4'), { format: 'mp4', endFrame: 1, session }),
+      (err: unknown) => {
+        assert.ok(err instanceof PrismxError);
+        assert.equal(err.code, 'VALIDATION_FAILED');
+        assert.ok(err.diagnostics.some((d) => d.code === 'VIDEO_ODD_DIMENSIONS'));
+        return true;
+      },
+    );
+
+    const evenScene = new Scene({ width: 128, height: 72 });
+    evenScene.addBox('b');
+    await assert.rejects(
+      () =>
+        evenScene.renderVideo(path.join(tmpDir, 'missing_sc.webm'), {
+          format: 'sidecar_vp9_alpha',
+          endFrame: 1,
+          ffmpegPath: '/nonexistent/prismx-missing-ffmpeg',
+          session,
+        }),
+      (err: unknown) => err instanceof PrismxError && err.code === 'SIDECAR_UNAVAILABLE',
+    );
+
+    const m3 = new Scene({ id: 'm3_ts', width: 128, height: 72 });
+    m3.setEnvironmentTransparent();
+    m3.setCamera({ position: [0.0, 2.0, 4.0], target: [0.0, 0.4, 0.0] });
+    m3.setTimeline({ fps: 24.0, durationS: 0.25 });
+    m3.addDirectionalLight({ direction: [-0.8, -0.7, 0.3], intensity: 4.0 });
+    m3.addPlane('catcher', { width: 12.0, depth: 12.0, isStaticSupport: true, isShadowCatcher: true });
+    m3.addBox('hero', { size: [0.8, 0.8, 0.8], position: [0.0, 0.4, 0.0] });
+
+    const still16 = path.join(tmpDir, 'm3_16.png');
+    const stillRes = await m3.renderStill(still16, {
+      engine: 'path_trace',
+      backend: 'cpu',
+      samples: 2,
+      format: 'png16',
+      aovs: ['beauty', 'alpha', 'shadow_catcher', 'depth', 'normal', 'object_id'],
+      writeManifest: true,
+      session,
+    });
+    assert.equal(stillRes.format, 'png16');
+    assert.ok(stillRes.manifest_path && fs.existsSync(stillRes.manifest_path));
+    assert.ok(fs.existsSync(stillRes.aovs.shadow_catcher));
+    assert.ok(fs.existsSync(stillRes.aovs.object_id));
+
+    const mp4Path = path.join(tmpDir, 'm3.mp4');
+    const mp4Res = await m3.renderVideo(mp4Path, {
+      format: 'mp4',
+      engine: 'raster',
+      backend: 'auto',
+      startFrame: 0,
+      endFrame: 3,
+      aovs: ['depth', 'shadow_catcher'],
+      aovFormat: 'exr',
+      writeManifest: true,
+      session,
+    });
+    assert.equal(mp4Res.frame_count, 4);
+    assert.ok(fs.readFileSync(mp4Path).includes(Buffer.from('ftyp')));
+
+    const webmaPath = path.join(tmpDir, 'm3_alpha.webm');
+    const webmaRes = await m3.renderVideo(webmaPath, {
+      format: 'webm_alpha',
+      engine: 'raster',
+      backend: 'cpu',
+      startFrame: 0,
+      endFrame: 3,
+      session,
+    });
+    assert.equal(webmaRes.frame_count, 4);
+    assert.deepEqual([...fs.readFileSync(webmaPath).subarray(0, 4)], [0x1a, 0x45, 0xdf, 0xa3]);
+
+    const pv = await m3.preview({ engine: 'raster', backend: 'cpu', session });
+    try {
+      const rHtml = await fetch(`${pv.url}/`);
+      assert.equal(rHtml.status, 200);
+      assert.ok((await rHtml.text()).includes('prismx Viewport'));
+      const rDiag = await fetch(`${pv.url}/api/diagnostics?frame=0`);
+      assert.equal(rDiag.status, 200);
+      const rFrame = await fetch(`${pv.url}/api/frame`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ frame: 0, engine: 'raster', aov: 'depth' }),
+      });
+      assert.equal(rFrame.status, 200);
+      const buf = Buffer.from(await rFrame.arrayBuffer());
+      assert.deepEqual([...buf.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+      const rPut = await fetch(`${pv.url}/api/scene`, { method: 'PUT', body: '{}' });
+      assert.equal(rPut.status, 405);
+    } finally {
+      await pv.close();
+    }
   } finally {
     await session.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

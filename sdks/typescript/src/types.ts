@@ -1,7 +1,18 @@
 export type RenderBackend = 'auto' | 'gpu' | 'cpu';
 export type RenderEngine = 'raster' | 'path_trace';
 export type ToneMapper = 'agx' | 'aces' | 'linear';
-export type OutputFormat = 'png' | 'exr';
+export type OutputFormat = 'png' | 'png16' | 'exr';
+export type AovPass = 'beauty' | 'alpha' | 'shadow_catcher' | 'depth' | 'normal' | 'object_id';
+export type VideoFormat =
+  | 'mp4'
+  | 'webm'
+  | 'webm_alpha'
+  | 'png_sequence'
+  | 'png16_sequence'
+  | 'exr_sequence'
+  | 'sidecar_vp9_alpha'
+  | 'sidecar_prores4444'
+  | 'sidecar_mp4';
 export type UpAxis = 'y_up' | 'z_up';
 export type AlignAxis = 'x' | 'y' | 'z';
 export type AlignAnchor = 'min' | 'center' | 'max';
@@ -190,6 +201,13 @@ export interface LightingReport {
   warnings: LightingWarning[];
 }
 
+export interface ObjectIdLegendEntry {
+  index: number;
+  id: string;
+  color_rgb8: [number, number, number];
+  color_hex: string;
+}
+
 export interface RenderStillResult {
   output_path: string;
   width: number;
@@ -200,6 +218,34 @@ export interface RenderStillResult {
   gpu_device: string | null;
   tone_mapper: ToneMapper;
   elapsed_ms: number;
+  aovs: Record<string, string>;
+  manifest_path: string | null;
+  object_id_legend: ObjectIdLegendEntry[];
+}
+
+export interface RenderVideoResult {
+  output_path: string;
+  format: VideoFormat;
+  width: number;
+  height: number;
+  fps: number;
+  start_frame: number;
+  end_frame: number;
+  frame_count: number;
+  duration_s: number;
+  engine_used: RenderEngine;
+  backend_used: string;
+  gpu_device: string | null;
+  aov_dir: string | null;
+  aovs: Record<string, string>;
+  manifest_path: string | null;
+  elapsed_ms: number;
+}
+
+export interface PreviewInfo {
+  url: string;
+  host: string;
+  port: number;
 }
 
 export interface ValidateResult {

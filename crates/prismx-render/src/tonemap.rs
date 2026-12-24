@@ -93,6 +93,23 @@ pub fn hdr_to_rgba8(hdr: &[[f32; 4]], mapper: ToneMapper) -> Vec<u8> {
     out
 }
 
+pub fn hdr_to_rgba16(hdr: &[[f32; 4]], mapper: ToneMapper) -> Vec<u16> {
+    let mut out = Vec::with_capacity(hdr.len() * 4);
+    for px in hdr {
+        let mapped = apply_tonemap([px[0], px[1], px[2]], mapper);
+        let a = if px[3].is_finite() {
+            (px[3].clamp(0.0, 1.0) * 65535.0).round() as u16
+        } else {
+            65535
+        };
+        out.push((linear_to_srgb_channel(mapped[0]) * 65535.0).round() as u16);
+        out.push((linear_to_srgb_channel(mapped[1]) * 65535.0).round() as u16);
+        out.push((linear_to_srgb_channel(mapped[2]) * 65535.0).round() as u16);
+        out.push(a);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +123,20 @@ mod tests {
         assert!(low[0] < mid[0] && mid[0] <= high[0]);
         assert!(high[0] <= 1.0 && high[0] > 0.8);
         assert_eq!(nan_px, tonemap_agx([0.0, 0.0, 0.0]));
+
+        let rgba16 = hdr_to_rgba16(
+            &[
+                [0.18, 0.18, 0.18, 0.5],
+                [8.0, 8.0, 8.0, 1.0],
+                [f32::NAN, f32::INFINITY, -1.0, 0.25],
+            ],
+            ToneMapper::AgX,
+        );
+        assert_eq!(rgba16.len(), 12);
+        assert!(rgba16[0] < rgba16[4], "16-bit AgX must be monotonic");
+        assert!(rgba16[4] > 50000);
+        assert!((rgba16[3] as i32 - 32768).abs() <= 1);
+        assert_eq!(&rgba16[8..11], &[0, 0, 0]);
+        assert!((rgba16[11] as i32 - 16384).abs() <= 1);
     }
 }

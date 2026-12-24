@@ -187,6 +187,7 @@ mod tests {
             normal: Some(normal),
             depth: Some(depth),
             object_ids: Some(object_ids),
+            shadow_catcher: None,
         };
         denoise_a_trous(&mut hdr, 3);
 

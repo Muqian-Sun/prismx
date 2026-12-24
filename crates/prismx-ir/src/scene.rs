@@ -146,6 +146,10 @@ fn default_indirect_clamp() -> f32 {
     10.0
 }
 
+fn default_bitrate_kbps() -> u32 {
+    4000
+}
+
 /// Complete declarative 3D scene document (Right-Handed, +Y up, -Z camera forward, SI meters).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneDocument {
@@ -812,6 +816,8 @@ pub struct SceneObject {
     #[serde(default)]
     pub is_static_support: bool,
     #[serde(default)]
+    pub is_shadow_catcher: bool,
+    #[serde(default)]
     pub instances: Vec<TransformSpec>,
     #[serde(default)]
     pub array_pattern: Option<ArrayPatternSpec>,
@@ -837,6 +843,7 @@ impl Default for SceneObject {
             forward_axis: default_forward_axis(),
             visible: true,
             is_static_support: false,
+            is_shadow_catcher: false,
             instances: Vec::new(),
             array_pattern: None,
             rigid_body: None,
@@ -921,7 +928,80 @@ pub enum ToneMapper {
 pub enum OutputFormat {
     #[default]
     Png,
+    #[serde(rename = "png16")]
+    Png16,
     Exr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AovPass {
+    Beauty,
+    Alpha,
+    ShadowCatcher,
+    Depth,
+    Normal,
+    ObjectId,
+}
+
+impl AovPass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Beauty => "beauty",
+            Self::Alpha => "alpha",
+            Self::ShadowCatcher => "shadow_catcher",
+            Self::Depth => "depth",
+            Self::Normal => "normal",
+            Self::ObjectId => "object_id",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoFormat {
+    #[default]
+    Mp4,
+    Webm,
+    WebmAlpha,
+    PngSequence,
+    #[serde(rename = "png16_sequence")]
+    Png16Sequence,
+    ExrSequence,
+    #[serde(rename = "sidecar_vp9_alpha")]
+    SidecarVp9Alpha,
+    #[serde(rename = "sidecar_prores4444")]
+    SidecarProres4444,
+    #[serde(rename = "sidecar_mp4")]
+    SidecarMp4,
+}
+
+impl VideoFormat {
+    pub fn uses_yuv420(self) -> bool {
+        matches!(
+            self,
+            Self::Mp4 | Self::Webm | Self::WebmAlpha | Self::SidecarVp9Alpha | Self::SidecarMp4
+        )
+    }
+
+    pub fn is_sequence(self) -> bool {
+        matches!(
+            self,
+            Self::PngSequence | Self::Png16Sequence | Self::ExrSequence
+        )
+    }
+
+    pub fn has_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::WebmAlpha
+                | Self::PngSequence
+                | Self::Png16Sequence
+                | Self::ExrSequence
+                | Self::SidecarVp9Alpha
+                | Self::SidecarProres4444
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -952,6 +1032,14 @@ pub struct RenderStillOptions {
     pub frame: Option<u32>,
     #[serde(default = "default_motion_blur_subframes")]
     pub motion_blur_subframes: u32,
+    #[serde(default)]
+    pub aovs: Vec<AovPass>,
+    #[serde(default)]
+    pub aov_dir: Option<String>,
+    #[serde(default)]
+    pub write_manifest: bool,
+    #[serde(default)]
+    pub depth_max_m: Option<f32>,
     pub output_path: String,
 }
 
@@ -971,7 +1059,87 @@ impl Default for RenderStillOptions {
             time_s: None,
             frame: None,
             motion_blur_subframes: default_motion_blur_subframes(),
+            aovs: Vec::new(),
+            aov_dir: None,
+            write_manifest: false,
+            depth_max_m: None,
             output_path: "frame.png".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderVideoOptions {
+    #[serde(default)]
+    pub engine: RenderEngine,
+    #[serde(default)]
+    pub backend: RenderBackend,
+    #[serde(default = "default_samples")]
+    pub samples: u32,
+    #[serde(default = "default_max_bounces")]
+    pub max_bounces: u32,
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default = "default_indirect_clamp")]
+    pub indirect_clamp: f32,
+    #[serde(default)]
+    pub denoise: bool,
+    #[serde(default = "default_denoise_iterations")]
+    pub denoise_iterations: u32,
+    #[serde(default)]
+    pub tone_mapper: ToneMapper,
+    #[serde(default = "default_motion_blur_subframes")]
+    pub motion_blur_subframes: u32,
+    #[serde(default)]
+    pub format: VideoFormat,
+    pub output_path: String,
+    #[serde(default)]
+    pub start_frame: u32,
+    #[serde(default)]
+    pub end_frame: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<f32>,
+    #[serde(default = "default_bitrate_kbps")]
+    pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub aovs: Vec<AovPass>,
+    #[serde(default)]
+    pub aov_format: OutputFormat,
+    #[serde(default)]
+    pub aov_dir: Option<String>,
+    #[serde(default)]
+    pub write_manifest: bool,
+    #[serde(default)]
+    pub depth_max_m: Option<f32>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
+}
+
+impl Default for RenderVideoOptions {
+    fn default() -> Self {
+        Self {
+            engine: RenderEngine::default(),
+            backend: RenderBackend::default(),
+            samples: default_samples(),
+            max_bounces: default_max_bounces(),
+            seed: 0,
+            indirect_clamp: default_indirect_clamp(),
+            denoise: false,
+            denoise_iterations: default_denoise_iterations(),
+            tone_mapper: ToneMapper::default(),
+            motion_blur_subframes: default_motion_blur_subframes(),
+            format: VideoFormat::default(),
+            output_path: "out.mp4".to_string(),
+            start_frame: 0,
+            end_frame: None,
+            fps: None,
+            bitrate_kbps: default_bitrate_kbps(),
+            aovs: Vec::new(),
+            aov_format: OutputFormat::Png,
+            aov_dir: None,
+            write_manifest: false,
+            depth_max_m: None,
+            ffmpeg_path: None,
         }
     }
 }

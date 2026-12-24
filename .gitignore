@@ -11,6 +11,8 @@ sdks/typescript/bin/
 *.exr
 *.mp4
 *.webm
+*.mov
 *.whl
 *.tgz
+/release-artifacts/
 .DS_Store
