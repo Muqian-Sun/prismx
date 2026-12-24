@@ -118,6 +118,7 @@ def main(argv: list[str]) -> int:
             ["cargo", "metadata", "--format-version=1", "--manifest-path", args.manifest_path],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         meta = json.loads(proc.stdout)

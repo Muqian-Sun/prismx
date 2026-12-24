@@ -144,6 +144,8 @@ print(json.dumps({{"wheel_smoke": "ok", "binary": str(bin_path), "backend": mp4[
             cwd=str(tmp),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         print(proc.stdout.strip())
@@ -191,7 +193,7 @@ try {{
   s.addDirectionalLight({{ direction: [-0.8, -0.7, 0.3], intensity: 4.0 }});
   s.addPlane('floor', {{ width: 10.0, depth: 10.0, isStaticSupport: true }});
   s.addBox('box', {{ size: [0.8, 0.8, 0.8], position: [0.0, 0.4, 0.0] }});
-  const outMp4 = path.join({str(tmp)!r}, 'ts_smoke.mp4');
+  const outMp4 = path.join({json.dumps(str(tmp))}, 'ts_smoke.mp4');
   const res = await s.renderVideo(outMp4, {{
     format: 'mp4',
     engine: 'raster',
@@ -215,6 +217,8 @@ try {{
             cwd=str(tmp),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         print(proc.stdout.strip())
