@@ -1,20 +1,29 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
-use prismx_encode::{write_exr, write_png};
+use prismx_encode::{
+    write_exr, write_framex_manifest, write_png, write_png16, EncodeError, FramexLayerSuggestion,
+    FramexManifest, ManifestAovEntry, ManifestCameraFrame, ManifestObjectIdEntry,
+    VideoStreamWriter,
+};
 use prismx_geom::{
     build_world_bvh, inspect_asset, resolve_scene_objects, GeomError, SessionAssetCache,
 };
 use prismx_inspect::{analyze_lighting, inspect_framing, inspect_spatial, inspect_timeline};
 use prismx_ir::{
-    decode_request, validate_scene, Diagnostic, OutputFormat, ProtocolRequest, RuntimeCommand,
-    SceneDocument,
+    compute_effective_duration_s, decode_request, validate_render_video_options, validate_scene,
+    AovPass, Diagnostic, EnvironmentSpec, OutputFormat, ProtocolRequest, RenderStillOptions,
+    RuntimeCommand, SceneDocument, ToneMapper, VideoFormat,
 };
 use prismx_physics::{bake_scene_physics, settle_scene, solve_scene_constraints, PhysicsError};
+use prismx_preview::{start_preview_server, PreviewHandle};
 use prismx_render::{
-    hdr_to_rgba8, probe_host, render_hdr_frame_with_gbuffer, render_scene_frame, GpuContext,
-    HostProbeReport, RenderError,
+    build_object_id_legend, encode_aov_rgba16, encode_aov_rgba8, extract_aov_hdr, hdr_to_rgba16,
+    hdr_to_rgba8, probe_host, render_hdr_frame_with_gbuffer, render_scene_frame_with_aovs,
+    GpuContext, HostProbeReport, ObjectIdLegendEntry, RenderError,
 };
 use serde::Serialize;
 
@@ -49,6 +58,29 @@ struct RenderStillResult {
     gpu_device: Option<String>,
     tone_mapper: prismx_ir::ToneMapper,
     elapsed_ms: f64,
+    aovs: BTreeMap<String, String>,
+    manifest_path: Option<String>,
+    object_id_legend: Vec<ObjectIdLegendEntry>,
+}
+
+#[derive(Serialize)]
+struct RenderVideoResult {
+    output_path: String,
+    format: VideoFormat,
+    width: u32,
+    height: u32,
+    fps: f32,
+    start_frame: u32,
+    end_frame: u32,
+    frame_count: u32,
+    duration_s: f32,
+    engine_used: prismx_ir::RenderEngine,
+    backend_used: String,
+    gpu_device: Option<String>,
+    aov_dir: Option<String>,
+    aovs: BTreeMap<String, String>,
+    manifest_path: Option<String>,
+    elapsed_ms: f64,
 }
 
 #[derive(Default)]
@@ -56,6 +88,149 @@ struct SessionState {
     probe_cache: Option<HostProbeReport>,
     asset_cache: SessionAssetCache,
     gpu_ctx: Option<GpuContext>,
+    preview: Option<PreviewHandle>,
+}
+
+fn error_code_for_encode(err: &EncodeError) -> &'static str {
+    match err {
+        EncodeError::SidecarUnavailable(_) => "SIDECAR_UNAVAILABLE",
+        _ => "ENCODE_FAILED",
+    }
+}
+
+fn format_ext(fmt: OutputFormat) -> &'static str {
+    match fmt {
+        OutputFormat::Png | OutputFormat::Png16 => "png",
+        OutputFormat::Exr => "exr",
+    }
+}
+
+fn format_name(fmt: OutputFormat) -> &'static str {
+    match fmt {
+        OutputFormat::Png => "png",
+        OutputFormat::Png16 => "png16",
+        OutputFormat::Exr => "exr",
+    }
+}
+
+fn aov_color_encoding(pass: AovPass, fmt: OutputFormat, tone_mapper: ToneMapper) -> String {
+    match (pass, fmt) {
+        (AovPass::Beauty, OutputFormat::Exr) => "linear_rec709_hdr".into(),
+        (AovPass::Beauty, _) => match tone_mapper {
+            ToneMapper::AgX => "srgb_agx".into(),
+            ToneMapper::Aces => "srgb_aces".into(),
+            ToneMapper::Linear => "srgb_linear".into(),
+        },
+        (AovPass::Depth, OutputFormat::Exr) => "linear_meters".into(),
+        (AovPass::Depth, _) => "linear_normalized_near_white".into(),
+        (AovPass::Normal, OutputFormat::Exr) => "signed_world_normal".into(),
+        (AovPass::Normal, _) => "unit_encoded_01_world_normal".into(),
+        (AovPass::ObjectId, OutputFormat::Exr) => "r_index_1based_gb_palette".into(),
+        (AovPass::ObjectId, _) => "deterministic_palette_rgb".into(),
+        (AovPass::ShadowCatcher, _) => "straight_alpha_shadow_matte".into(),
+        (AovPass::Alpha, _) => "linear_coverage_matte".into(),
+    }
+}
+
+fn write_image_output(
+    path: &Path,
+    format: OutputFormat,
+    width: u32,
+    height: u32,
+    pass: AovPass,
+    hdr_data: &[[f32; 4]],
+    tone_mapper: ToneMapper,
+) -> Result<(), EncodeError> {
+    match format {
+        OutputFormat::Png => {
+            let rgba8 = encode_aov_rgba8(pass, hdr_data, tone_mapper);
+            write_png(path, width, height, rgba8)
+        }
+        OutputFormat::Png16 => {
+            let rgba16 = encode_aov_rgba16(pass, hdr_data, tone_mapper);
+            write_png16(path, width, height, rgba16)
+        }
+        OutputFormat::Exr => write_exr(path, width, height, hdr_data),
+    }
+}
+
+fn compute_depth_range(scene: &SceneDocument, depth_max_override: Option<f32>) -> [f32; 2] {
+    let near = scene.camera.near.max(1e-4);
+    let max_d = depth_max_override
+        .unwrap_or_else(|| scene.camera.far.min(100.0).max(near + 1.0))
+        .max(near + 1e-3);
+    [near, max_d]
+}
+
+fn build_camera_frame(frame: u32, time_s: f32, eval_scene: &SceneDocument) -> ManifestCameraFrame {
+    let aspect = eval_scene.width as f32 / eval_scene.height.max(1) as f32;
+    let vp = (eval_scene.camera.projection_matrix(aspect) * eval_scene.camera.view_matrix())
+        .to_cols_array_2d();
+    ManifestCameraFrame {
+        frame,
+        time_s,
+        position: eval_scene.camera.position,
+        target: eval_scene.camera.target,
+        up: eval_scene.camera.up,
+        fov_y_deg: eval_scene.camera.effective_fov_y_deg(),
+        focal_length_mm: eval_scene.camera.focal_length_mm,
+        f_stop: eval_scene.camera.f_stop,
+        focus_distance_m: eval_scene.camera.focus_distance_m,
+        near: eval_scene.camera.near,
+        far: eval_scene.camera.far,
+        view_proj_col_major: vp,
+    }
+}
+
+fn build_framex_layers(
+    primary_path: &str,
+    is_video: bool,
+    is_sequence: bool,
+    has_alpha: bool,
+    aovs: &BTreeMap<String, ManifestAovEntry>,
+) -> Vec<FramexLayerSuggestion> {
+    let primary_kind = if is_sequence {
+        "image_sequence"
+    } else if is_video {
+        "video"
+    } else {
+        "image"
+    };
+    let alpha_mode = if has_alpha { "straight" } else { "opaque" };
+    let mut layers = vec![FramexLayerSuggestion {
+        role: "beauty_foreground".into(),
+        kind: primary_kind.into(),
+        path: primary_path.to_string(),
+        blend_mode: "normal".into(),
+        alpha_mode: alpha_mode.into(),
+    }];
+    if let Some(sc) = aovs.get("shadow_catcher") {
+        layers.push(FramexLayerSuggestion {
+            role: "shadow_catcher".into(),
+            kind: if is_video || is_sequence {
+                "image_sequence".into()
+            } else {
+                "image".into()
+            },
+            path: sc.path.clone(),
+            blend_mode: "normal".into(),
+            alpha_mode: "straight".into(),
+        });
+    }
+    if let Some(dep) = aovs.get("depth") {
+        layers.push(FramexLayerSuggestion {
+            role: "depth_map".into(),
+            kind: if is_video || is_sequence {
+                "image_sequence".into()
+            } else {
+                "image".into()
+            },
+            path: dep.path.clone(),
+            blend_mode: "data".into(),
+            alpha_mode: "opaque".into(),
+        });
+    }
+    layers
 }
 
 fn emit_json_line<T: Serialize>(val: &T) {
@@ -353,7 +528,16 @@ fn dispatch_request(req: ProtocolRequest, state: &mut SessionState) -> ExitCode 
             }
         }
         RuntimeCommand::RenderStill { scene, options } => {
-            let diags = validate_scene(&scene, true);
+            let mut diags = validate_scene(&scene, true);
+            if let Some(dm) = options.depth_max_m {
+                if !dm.is_finite() || dm <= scene.camera.near || dm <= 0.0 {
+                    diags.push(Diagnostic::new(
+                        "options.depth_max_m",
+                        "INVALID_DEPTH_RANGE",
+                        format!("depth_max_m ({dm}) must be finite and > camera.near"),
+                    ));
+                }
+            }
             if !diags.is_empty() {
                 emit_error("VALIDATION_FAILED", "scene validation failed", diags);
                 return ExitCode::from(1);
@@ -361,7 +545,7 @@ fn dispatch_request(req: ProtocolRequest, state: &mut SessionState) -> ExitCode 
             if state.probe_cache.is_none() {
                 state.probe_cache = Some(probe_host());
             }
-            let rendered = match render_scene_frame(
+            let resolved = match render_scene_frame_with_aovs(
                 &scene,
                 &options,
                 Some(&mut state.asset_cache),
@@ -375,41 +559,506 @@ fn dispatch_request(req: ProtocolRequest, state: &mut SessionState) -> ExitCode 
                 }
             };
 
-            let encode_res = match options.format {
-                OutputFormat::Png => {
-                    let rgba8 = hdr_to_rgba8(&rendered.hdr.rgba, options.tone_mapper);
-                    write_png(
-                        &options.output_path,
-                        rendered.hdr.width,
-                        rendered.hdr.height,
-                        rgba8,
-                    )
-                }
-                OutputFormat::Exr => write_exr(
-                    &options.output_path,
-                    rendered.hdr.width,
-                    rendered.hdr.height,
-                    &rendered.hdr.rgba,
-                ),
-            };
-            if let Err(err) = encode_res {
-                emit_error("ENCODE_FAILED", err.to_string(), Vec::new());
+            let out_path = PathBuf::from(&options.output_path);
+            let hdr = &resolved.frame.hdr;
+            if let Err(err) = write_image_output(
+                &out_path,
+                options.format,
+                hdr.width,
+                hdr.height,
+                AovPass::Beauty,
+                &hdr.rgba,
+                options.tone_mapper,
+            ) {
+                emit_error(error_code_for_encode(&err), err.to_string(), Vec::new());
                 return ExitCode::from(1);
             }
+
+            let depth_range = compute_depth_range(&resolved.evaluated_scene, options.depth_max_m);
+            let for_exr = matches!(options.format, OutputFormat::Exr);
+            let ext = format_ext(options.format);
+            let stem = out_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("frame");
+            let aov_base_dir = options
+                .aov_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    out_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                });
+
+            let mut aovs_written = BTreeMap::new();
+            let mut manifest_aovs = BTreeMap::new();
+            for &pass in &options.aovs {
+                let aov_file = aov_base_dir.join(format!("{stem}_{}.{ext}", pass.as_str()));
+                let pass_hdr = extract_aov_hdr(
+                    hdr,
+                    pass,
+                    &resolved.objects,
+                    depth_range[0],
+                    depth_range[1],
+                    for_exr,
+                );
+                if let Err(err) = write_image_output(
+                    &aov_file,
+                    options.format,
+                    hdr.width,
+                    hdr.height,
+                    pass,
+                    &pass_hdr,
+                    options.tone_mapper,
+                ) {
+                    emit_error(error_code_for_encode(&err), err.to_string(), Vec::new());
+                    return ExitCode::from(1);
+                }
+                let path_str = aov_file.to_string_lossy().into_owned();
+                aovs_written.insert(pass.as_str().to_string(), path_str.clone());
+                manifest_aovs.insert(
+                    pass.as_str().to_string(),
+                    ManifestAovEntry {
+                        pass: pass.as_str().to_string(),
+                        format: format_name(options.format).to_string(),
+                        path: path_str,
+                        color_encoding: aov_color_encoding(pass, options.format, options.tone_mapper),
+                        depth_range_m: if matches!(pass, AovPass::Depth) {
+                            Some(depth_range)
+                        } else {
+                            None
+                        },
+                    },
+                );
+            }
+
+            let legend = if options.write_manifest || !options.aovs.is_empty() {
+                build_object_id_legend(&resolved.objects)
+            } else {
+                Vec::new()
+            };
+
+            let manifest_path = if options.write_manifest || !options.aovs.is_empty() {
+                let mf_path = aov_base_dir.join("framex_manifest.json");
+                let fps = resolved.evaluated_scene.timeline.fps.max(1.0);
+                let frame_idx = options.frame.unwrap_or(0);
+                let time_s = options.time_s.unwrap_or(frame_idx as f32 / fps);
+                let has_alpha = matches!(resolved.evaluated_scene.environment, EnvironmentSpec::Transparent)
+                    || resolved.evaluated_scene.objects.iter().any(|o| o.is_shadow_catcher);
+                let manifest = FramexManifest {
+                    schema_version: "1.0".into(),
+                    generator: "prismx 0.1.0".into(),
+                    scene_id: resolved.evaluated_scene.id.clone(),
+                    width: hdr.width,
+                    height: hdr.height,
+                    fps,
+                    start_frame: frame_idx,
+                    end_frame: frame_idx,
+                    frame_count: 1,
+                    duration_s: 1.0 / fps,
+                    tone_mapper: format!("{:?}", options.tone_mapper).to_lowercase(),
+                    color_space: if for_exr {
+                        "linear_rec709".into()
+                    } else {
+                        "srgb".into()
+                    },
+                    alpha_mode: if has_alpha {
+                        "straight".into()
+                    } else {
+                        "opaque".into()
+                    },
+                    primary_output: options.output_path.clone(),
+                    depth_range_m: depth_range,
+                    aovs: manifest_aovs.clone(),
+                    object_id_legend: legend
+                        .iter()
+                        .map(|e| ManifestObjectIdEntry {
+                            index: e.index,
+                            id: e.id.clone(),
+                            color_rgb8: e.color_rgb8,
+                            color_hex: e.color_hex.clone(),
+                        })
+                        .collect(),
+                    camera_frames: vec![build_camera_frame(frame_idx, time_s, &resolved.evaluated_scene)],
+                    framex_layers: build_framex_layers(
+                        &options.output_path,
+                        false,
+                        false,
+                        has_alpha,
+                        &manifest_aovs,
+                    ),
+                };
+                if let Err(err) = write_framex_manifest(&mf_path, &manifest) {
+                    emit_error(error_code_for_encode(&err), err.to_string(), Vec::new());
+                    return ExitCode::from(1);
+                }
+                Some(mf_path.to_string_lossy().into_owned())
+            } else {
+                None
+            };
 
             emit_json_line(&RuntimeEvent::Result {
                 ok: true,
                 data: RenderStillResult {
                     output_path: options.output_path,
-                    width: rendered.hdr.width,
-                    height: rendered.hdr.height,
+                    width: hdr.width,
+                    height: hdr.height,
                     format: options.format,
-                    engine_used: rendered.engine_used,
-                    backend_used: rendered.backend_used,
-                    gpu_device: rendered.gpu_device,
+                    engine_used: resolved.frame.engine_used,
+                    backend_used: resolved.frame.backend_used,
+                    gpu_device: resolved.frame.gpu_device,
                     tone_mapper: options.tone_mapper,
-                    elapsed_ms: rendered.elapsed_ms,
+                    elapsed_ms: resolved.frame.elapsed_ms,
+                    aovs: aovs_written,
+                    manifest_path,
+                    object_id_legend: legend,
                 },
+            });
+            ExitCode::SUCCESS
+        }
+        RuntimeCommand::RenderVideo { scene, options } => {
+            let t0 = Instant::now();
+            let mut diags = validate_scene(&scene, true);
+            diags.extend(validate_render_video_options(&scene, &options));
+            if !diags.is_empty() {
+                emit_error("VALIDATION_FAILED", "video render validation failed", diags);
+                return ExitCode::from(1);
+            }
+            if state.probe_cache.is_none() {
+                state.probe_cache = Some(probe_host());
+            }
+
+            let fps = options.fps.unwrap_or(scene.timeline.fps).clamp(1.0, 240.0);
+            let default_end = (compute_effective_duration_s(&scene) * fps)
+                .round()
+                .max(options.start_frame as f32) as u32;
+            let end_frame = options.end_frame.unwrap_or(default_end).max(options.start_frame);
+            let frame_count = end_frame - options.start_frame + 1;
+
+            let mut writer = match VideoStreamWriter::new(
+                options.format,
+                &options.output_path,
+                scene.width,
+                scene.height,
+                fps,
+                options.bitrate_kbps,
+                options.ffmpeg_path.as_deref(),
+            ) {
+                Ok(w) => w,
+                Err(err) => {
+                    emit_error(error_code_for_encode(&err), err.to_string(), Vec::new());
+                    return ExitCode::from(1);
+                }
+            };
+
+            let out_path = PathBuf::from(&options.output_path);
+            let aov_dir_path = if !options.aovs.is_empty() {
+                Some(
+                    options
+                        .aov_dir
+                        .as_ref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            if options.format.is_sequence() {
+                                out_path.join("aovs")
+                            } else {
+                                let parent = out_path
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or_else(|| PathBuf::from("."));
+                                let stem = out_path
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("video");
+                                parent.join(format!("{stem}_aovs"))
+                            }
+                        }),
+                )
+            } else {
+                options.aov_dir.as_ref().map(PathBuf::from)
+            };
+
+            let depth_range = compute_depth_range(&scene, options.depth_max_m);
+            let aov_for_exr = matches!(options.aov_format, OutputFormat::Exr);
+            let aov_ext = format_ext(options.aov_format);
+
+            let mut engine_used = options.engine;
+            let mut backend_used = String::new();
+            let mut gpu_device = None;
+            let mut camera_frames = Vec::with_capacity(frame_count as usize);
+            let mut legend: Vec<ObjectIdLegendEntry> = Vec::new();
+
+            for f in options.start_frame..=end_frame {
+                let frame_opts = RenderStillOptions {
+                    engine: options.engine,
+                    backend: options.backend,
+                    samples: options.samples,
+                    max_bounces: options.max_bounces,
+                    seed: options.seed.wrapping_add(f as u64 * 1009),
+                    indirect_clamp: options.indirect_clamp,
+                    denoise: options.denoise,
+                    denoise_iterations: options.denoise_iterations,
+                    tone_mapper: options.tone_mapper,
+                    format: OutputFormat::Png,
+                    time_s: Some(f as f32 / fps),
+                    frame: Some(f),
+                    motion_blur_subframes: options.motion_blur_subframes,
+                    aovs: options.aovs.clone(),
+                    aov_dir: None,
+                    write_manifest: options.write_manifest,
+                    depth_max_m: options.depth_max_m,
+                    output_path: options.output_path.clone(),
+                };
+                let resolved = match render_scene_frame_with_aovs(
+                    &scene,
+                    &frame_opts,
+                    Some(&mut state.asset_cache),
+                    Some(&mut state.gpu_ctx),
+                    state.probe_cache.as_ref(),
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        emit_error(error_code_for_render(&err), err.to_string(), Vec::new());
+                        return ExitCode::from(1);
+                    }
+                };
+
+                engine_used = resolved.frame.engine_used;
+                backend_used = resolved.frame.backend_used;
+                gpu_device = resolved.frame.gpu_device;
+
+                let hdr = &resolved.frame.hdr;
+                let rgba8 = hdr_to_rgba8(&hdr.rgba, options.tone_mapper);
+                let rgba16 = if matches!(options.format, VideoFormat::Png16Sequence) {
+                    Some(hdr_to_rgba16(&hdr.rgba, options.tone_mapper))
+                } else {
+                    None
+                };
+
+                if let Err(err) = writer.write_frame(
+                    f,
+                    &rgba8,
+                    rgba16.as_deref(),
+                    Some(&hdr.rgba),
+                ) {
+                    emit_error(error_code_for_encode(&err), err.to_string(), Vec::new());
+                    return ExitCode::from(1);
+                }
+
+                if let Some(base_aov) = &aov_dir_path {
+                    for &pass in &options.aovs {
+                        let pass_file = base_aov
+                            .join(pass.as_str())
+                            .join(format!("frame_{f:04}.{aov_ext}"));
+                        let pass_hdr = extract_aov_hdr(
+                            hdr,
+                            pass,
+                            &resolved.objects,
+                            depth_range[0],
+                            depth_range[1],
+                            aov_for_exr,
+                        );
+                        if let Err(err) = write_image_output(
+                            &pass_file,
+                            options.aov_format,
+                            hdr.width,
+                            hdr.height,
+                            pass,
+                            &pass_hdr,
+                            options.tone_mapper,
+                        ) {
+                            emit_error(error_code_for_encode(&err), err.to_string(), Vec::new());
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+
+                if legend.is_empty() && (options.write_manifest || !options.aovs.is_empty()) {
+                    legend = build_object_id_legend(&resolved.objects);
+                }
+                if options.write_manifest || !options.aovs.is_empty() {
+                    camera_frames.push(build_camera_frame(f, f as f32 / fps, &resolved.evaluated_scene));
+                }
+            }
+
+            if let Err(err) = writer.finish() {
+                emit_error(error_code_for_encode(&err), err.to_string(), Vec::new());
+                return ExitCode::from(1);
+            }
+
+            let mut aovs_map = BTreeMap::new();
+            let mut manifest_aovs = BTreeMap::new();
+            if let Some(base_aov) = &aov_dir_path {
+                for &pass in &options.aovs {
+                    let pattern = base_aov
+                        .join(pass.as_str())
+                        .join(format!("frame_%04d.{aov_ext}"))
+                        .to_string_lossy()
+                        .into_owned();
+                    aovs_map.insert(pass.as_str().to_string(), pattern.clone());
+                    manifest_aovs.insert(
+                        pass.as_str().to_string(),
+                        ManifestAovEntry {
+                            pass: pass.as_str().to_string(),
+                            format: format_name(options.aov_format).to_string(),
+                            path: pattern,
+                            color_encoding: aov_color_encoding(
+                                pass,
+                                options.aov_format,
+                                options.tone_mapper,
+                            ),
+                            depth_range_m: if matches!(pass, AovPass::Depth) {
+                                Some(depth_range)
+                            } else {
+                                None
+                            },
+                        },
+                    );
+                }
+            }
+
+            let manifest_path = if options.write_manifest || !options.aovs.is_empty() {
+                let mf_dir = aov_dir_path.clone().unwrap_or_else(|| {
+                    if options.format.is_sequence() {
+                        out_path.clone()
+                    } else {
+                        out_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| PathBuf::from("."))
+                    }
+                });
+                let mf_path = mf_dir.join("framex_manifest.json");
+                let has_alpha = options.format.has_alpha()
+                    && (matches!(scene.environment, EnvironmentSpec::Transparent)
+                        || scene.objects.iter().any(|o| o.is_shadow_catcher));
+                let manifest = FramexManifest {
+                    schema_version: "1.0".into(),
+                    generator: "prismx 0.1.0".into(),
+                    scene_id: scene.id.clone(),
+                    width: scene.width,
+                    height: scene.height,
+                    fps,
+                    start_frame: options.start_frame,
+                    end_frame,
+                    frame_count,
+                    duration_s: frame_count as f32 / fps,
+                    tone_mapper: format!("{:?}", options.tone_mapper).to_lowercase(),
+                    color_space: if matches!(options.format, VideoFormat::ExrSequence) {
+                        "linear_rec709".into()
+                    } else {
+                        "srgb".into()
+                    },
+                    alpha_mode: if has_alpha {
+                        "straight".into()
+                    } else {
+                        "opaque".into()
+                    },
+                    primary_output: options.output_path.clone(),
+                    depth_range_m: depth_range,
+                    aovs: manifest_aovs.clone(),
+                    object_id_legend: legend
+                        .iter()
+                        .map(|e| ManifestObjectIdEntry {
+                            index: e.index,
+                            id: e.id.clone(),
+                            color_rgb8: e.color_rgb8,
+                            color_hex: e.color_hex.clone(),
+                        })
+                        .collect(),
+                    camera_frames,
+                    framex_layers: build_framex_layers(
+                        &options.output_path,
+                        !options.format.is_sequence(),
+                        options.format.is_sequence(),
+                        has_alpha,
+                        &manifest_aovs,
+                    ),
+                };
+                if let Err(err) = write_framex_manifest(&mf_path, &manifest) {
+                    emit_error(error_code_for_encode(&err), err.to_string(), Vec::new());
+                    return ExitCode::from(1);
+                }
+                Some(mf_path.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+
+            emit_json_line(&RuntimeEvent::Result {
+                ok: true,
+                data: RenderVideoResult {
+                    output_path: options.output_path,
+                    format: options.format,
+                    width: scene.width,
+                    height: scene.height,
+                    fps,
+                    start_frame: options.start_frame,
+                    end_frame,
+                    frame_count,
+                    duration_s: frame_count as f32 / fps,
+                    engine_used,
+                    backend_used,
+                    gpu_device,
+                    aov_dir: aov_dir_path.map(|p| p.to_string_lossy().into_owned()),
+                    aovs: aovs_map,
+                    manifest_path,
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                },
+            });
+            ExitCode::SUCCESS
+        }
+        RuntimeCommand::StartPreview {
+            scene,
+            host,
+            port,
+            engine,
+            backend,
+        } => {
+            let diags = validate_scene(&scene, true);
+            if !diags.is_empty() {
+                emit_error("VALIDATION_FAILED", "scene validation failed", diags);
+                return ExitCode::from(1);
+            }
+            if let Some(mut old) = state.preview.take() {
+                old.stop();
+            }
+            match start_preview_server(scene, &host, port, engine, backend) {
+                Ok(handle) => {
+                    let info = serde_json::json!({
+                        "url": handle.url,
+                        "host": handle.host,
+                        "port": handle.port,
+                    });
+                    state.preview = Some(handle);
+                    emit_json_line(&RuntimeEvent::Result {
+                        ok: true,
+                        data: info,
+                    });
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    emit_error("PREVIEW_START_FAILED", err.to_string(), Vec::new());
+                    ExitCode::from(1)
+                }
+            }
+        }
+        RuntimeCommand::StopPreview => {
+            let stopped = if let Some(mut old) = state.preview.take() {
+                old.stop();
+                true
+            } else {
+                false
+            };
+            emit_json_line(&RuntimeEvent::Result {
+                ok: true,
+                data: serde_json::json!({ "stopped": stopped }),
             });
             ExitCode::SUCCESS
         }
@@ -687,5 +1336,253 @@ mod tests {
             ),
             ExitCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn runtime_m3_aovs_png16_video_manifest_and_preview_end_to_end() {
+        use prismx_ir::{
+            AnimationTrackSpec, CameraSpec, EasingSpec, Keyframe, LightSpec, RenderEngine,
+            RenderVideoOptions,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut scene = SceneDocument {
+            id: "m3_rt_test".into(),
+            width: 96,
+            height: 64,
+            environment: EnvironmentSpec::Transparent,
+            camera: CameraSpec {
+                position: [0.0, 2.0, 4.0],
+                target: [0.0, 0.4, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        scene.timeline.fps = 24.0;
+        scene.timeline.duration_s = 0.25;
+        scene.lights.push(LightSpec::Directional {
+            direction: [-0.8, -0.7, 0.3],
+            color: [1.0, 1.0, 1.0],
+            intensity: 4.0,
+        });
+        scene.objects.push(SceneObject {
+            id: "catcher".into(),
+            geometry: GeometrySpec::Plane {
+                width: 12.0,
+                depth: 12.0,
+            },
+            is_static_support: true,
+            is_shadow_catcher: true,
+            ..Default::default()
+        });
+        scene.objects.push(SceneObject {
+            id: "hero".into(),
+            geometry: GeometrySpec::Box {
+                size: [0.8, 0.8, 0.8],
+            },
+            transform: TransformSpec {
+                position: [0.0, 0.4, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        scene.animations.push(AnimationTrackSpec::ObjectRotationDeg {
+            object_id: "hero".into(),
+            keyframes: vec![
+                Keyframe {
+                    time_s: 0.0,
+                    value: [0.0, 0.0, 0.0],
+                    easing: EasingSpec::Linear,
+                },
+                Keyframe {
+                    time_s: 0.25,
+                    value: [0.0, 45.0, 0.0],
+                    easing: EasingSpec::Linear,
+                },
+            ],
+        });
+
+        let mut state = SessionState::default();
+
+        // 1. RenderStill Png16 + all 6 AOVs + framex_manifest.json
+        let still_path = dir.path().join("still16.png");
+        let still_code = dispatch_request(
+            ProtocolRequest {
+                magic: "PRMX".into(),
+                version: 1,
+                sdk_name: "test".into(),
+                sdk_version: "0.1.0".into(),
+                command: RuntimeCommand::RenderStill {
+                    scene: scene.clone(),
+                    options: RenderStillOptions {
+                        engine: RenderEngine::PathTrace,
+                        backend: RenderBackend::Cpu,
+                        samples: 2,
+                        max_bounces: 2,
+                        format: OutputFormat::Png16,
+                        aovs: vec![
+                            AovPass::Beauty,
+                            AovPass::Alpha,
+                            AovPass::ShadowCatcher,
+                            AovPass::Depth,
+                            AovPass::Normal,
+                            AovPass::ObjectId,
+                        ],
+                        write_manifest: true,
+                        output_path: still_path.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    },
+                },
+            },
+            &mut state,
+        );
+        assert_eq!(still_code, ExitCode::SUCCESS);
+        assert!(still_path.is_file());
+        assert!(dir.path().join("still16_shadow_catcher.png").is_file());
+        assert!(dir.path().join("still16_depth.png").is_file());
+        assert!(dir.path().join("still16_object_id.png").is_file());
+        assert!(dir.path().join("framex_manifest.json").is_file());
+
+        // 2. RenderVideo MP4 + EXR AOV sequence + WebM Alpha + negative checks
+        let mp4_path = dir.path().join("clip.mp4");
+        assert_eq!(
+            dispatch_request(
+                ProtocolRequest {
+                    magic: "PRMX".into(),
+                    version: 1,
+                    sdk_name: "test".into(),
+                    sdk_version: "0.1.0".into(),
+                    command: RuntimeCommand::RenderVideo {
+                        scene: scene.clone(),
+                        options: RenderVideoOptions {
+                            engine: RenderEngine::Raster,
+                            backend: RenderBackend::Cpu,
+                            format: VideoFormat::Mp4,
+                            output_path: mp4_path.to_string_lossy().into_owned(),
+                            start_frame: 0,
+                            end_frame: Some(3),
+                            fps: Some(24.0),
+                            aovs: vec![AovPass::Depth, AovPass::ShadowCatcher],
+                            aov_format: OutputFormat::Exr,
+                            write_manifest: true,
+                            ..Default::default()
+                        },
+                    },
+                },
+                &mut state,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(mp4_path.is_file());
+        assert!(dir.path().join("clip_aovs/depth/frame_0003.exr").is_file());
+        assert!(dir.path().join("clip_aovs/framex_manifest.json").is_file());
+
+        let webma_path = dir.path().join("clip_alpha.webm");
+        assert_eq!(
+            dispatch_request(
+                ProtocolRequest {
+                    magic: "PRMX".into(),
+                    version: 1,
+                    sdk_name: "test".into(),
+                    sdk_version: "0.1.0".into(),
+                    command: RuntimeCommand::RenderVideo {
+                        scene: scene.clone(),
+                        options: RenderVideoOptions {
+                            engine: RenderEngine::Raster,
+                            backend: RenderBackend::Cpu,
+                            format: VideoFormat::WebmAlpha,
+                            output_path: webma_path.to_string_lossy().into_owned(),
+                            start_frame: 0,
+                            end_frame: Some(3),
+                            fps: Some(24.0),
+                            ..Default::default()
+                        },
+                    },
+                },
+                &mut state,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(webma_path.is_file());
+
+        let mut odd_scene = scene.clone();
+        odd_scene.width = 95;
+        assert_ne!(
+            dispatch_request(
+                ProtocolRequest {
+                    magic: "PRMX".into(),
+                    version: 1,
+                    sdk_name: "test".into(),
+                    sdk_version: "0.1.0".into(),
+                    command: RuntimeCommand::RenderVideo {
+                        scene: odd_scene,
+                        options: RenderVideoOptions {
+                            format: VideoFormat::Mp4,
+                            output_path: dir.path().join("odd.mp4").to_string_lossy().into_owned(),
+                            ..Default::default()
+                        },
+                    },
+                },
+                &mut state,
+            ),
+            ExitCode::SUCCESS
+        );
+
+        assert_ne!(
+            dispatch_request(
+                ProtocolRequest {
+                    magic: "PRMX".into(),
+                    version: 1,
+                    sdk_name: "test".into(),
+                    sdk_version: "0.1.0".into(),
+                    command: RuntimeCommand::RenderVideo {
+                        scene: scene.clone(),
+                        options: RenderVideoOptions {
+                            format: VideoFormat::SidecarVp9Alpha,
+                            output_path: dir.path().join("sc.webm").to_string_lossy().into_owned(),
+                            ffmpeg_path: Some("/nonexistent/prismx-ffmpeg-bin".into()),
+                            ..Default::default()
+                        },
+                    },
+                },
+                &mut state,
+            ),
+            ExitCode::SUCCESS
+        );
+
+        // 3. StartPreview -> StopPreview lifecycle
+        assert_eq!(
+            dispatch_request(
+                ProtocolRequest {
+                    magic: "PRMX".into(),
+                    version: 1,
+                    sdk_name: "test".into(),
+                    sdk_version: "0.1.0".into(),
+                    command: RuntimeCommand::StartPreview {
+                        scene,
+                        host: "127.0.0.1".into(),
+                        port: 0,
+                        engine: RenderEngine::Raster,
+                        backend: RenderBackend::Cpu,
+                    },
+                },
+                &mut state,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(state.preview.is_some());
+        assert_eq!(
+            dispatch_request(
+                ProtocolRequest {
+                    magic: "PRMX".into(),
+                    version: 1,
+                    sdk_name: "test".into(),
+                    sdk_version: "0.1.0".into(),
+                    command: RuntimeCommand::StopPreview,
+                },
+                &mut state,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(state.preview.is_none());
     }
 }

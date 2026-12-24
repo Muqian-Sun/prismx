@@ -931,6 +931,7 @@ impl GpuContext {
             normal: None,
             depth: None,
             object_ids: None,
+            shadow_catcher: None,
         })
     }
 }

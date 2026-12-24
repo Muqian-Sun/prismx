@@ -11,6 +11,7 @@ prismx-physics.workspace = true
 prismx-inspect.workspace = true
 prismx-render.workspace = true
 prismx-encode.workspace = true
+prismx-preview.workspace = true
 mimalloc.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true

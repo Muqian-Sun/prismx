@@ -5,4 +5,17 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+prismx-ir.workspace = true
+prismx-geom.workspace = true
+prismx-physics.workspace = true
+prismx-inspect.workspace = true
+prismx-render.workspace = true
+prismx-encode.workspace = true
+tiny_http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+glam.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

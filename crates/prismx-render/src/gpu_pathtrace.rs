@@ -506,5 +506,6 @@ pub fn render_gpu_pathtrace(
         normal,
         depth,
         object_ids,
+        shadow_catcher: None,
     })
 }

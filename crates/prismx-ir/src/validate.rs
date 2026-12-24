@@ -1,7 +1,7 @@
 use crate::protocol::Diagnostic;
 use crate::scene::{
     AnimationTrackSpec, ArrayPatternSpec, EnvironmentSpec, GeometrySpec, LightSpec,
-    ProceduralTextureSpec, SceneDocument, SpatialConstraintSpec,
+    ProceduralTextureSpec, RenderVideoOptions, SceneDocument, SpatialConstraintSpec,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -934,6 +934,70 @@ pub fn validate_scene(scene: &SceneDocument, check_files: bool) -> Vec<Diagnosti
     diags
 }
 
+pub fn validate_render_video_options(
+    scene: &SceneDocument,
+    options: &RenderVideoOptions,
+) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    if options.output_path.trim().is_empty() {
+        diags.push(Diagnostic::new(
+            "options.output_path",
+            "EMPTY_OUTPUT_PATH",
+            "output_path cannot be empty",
+        ));
+    }
+    if options.format.uses_yuv420() && (scene.width % 2 != 0 || scene.height % 2 != 0) {
+        diags.push(Diagnostic::new(
+            "scene.dimensions",
+            "VIDEO_ODD_DIMENSIONS",
+            format!(
+                "YUV420 video format {:?} requires even width and height, got {}x{}",
+                options.format, scene.width, scene.height
+            ),
+        ));
+    }
+    if let Some(end_f) = options.end_frame {
+        if end_f < options.start_frame {
+            diags.push(Diagnostic::new(
+                "options.end_frame",
+                "INVALID_FRAME_RANGE",
+                format!(
+                    "end_frame ({end_f}) must be >= start_frame ({})",
+                    options.start_frame
+                ),
+            ));
+        }
+    }
+    let fps = options.fps.unwrap_or(scene.timeline.fps);
+    if !fps.is_finite() || fps <= 0.0 || fps > 240.0 {
+        diags.push(Diagnostic::new(
+            "options.fps",
+            "INVALID_FPS",
+            format!("fps ({fps}) must be finite and in (0, 240]"),
+        ));
+    }
+    if options.bitrate_kbps == 0 {
+        diags.push(Diagnostic::new(
+            "options.bitrate_kbps",
+            "INVALID_BITRATE",
+            "bitrate_kbps must be > 0",
+        ));
+    }
+    if let Some(dm) = options.depth_max_m {
+        if !dm.is_finite() || dm <= scene.camera.near || dm <= 0.0 {
+            diags.push(Diagnostic::new(
+                "options.depth_max_m",
+                "INVALID_DEPTH_RANGE",
+                format!(
+                    "depth_max_m ({dm}) must be finite and > camera.near ({})",
+                    scene.camera.near
+                ),
+            ));
+        }
+    }
+    diags
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1061,29 @@ mod tests {
         assert!(codes.contains("UNKNOWN_OBJECT"), "{d:?}");
         assert!(codes.contains("INVALID_GEOMETRY"), "{d:?}");
         assert!(codes.contains("EMPTY_TRACK"), "{d:?}");
+    }
+
+    #[test]
+    fn catches_invalid_m3_video_options() {
+        let mut s = SceneDocument::default();
+        s.width = 321;
+        s.height = 180;
+        let opts = RenderVideoOptions {
+            start_frame: 10,
+            end_frame: Some(4),
+            output_path: " ".into(),
+            bitrate_kbps: 0,
+            fps: Some(-5.0),
+            depth_max_m: Some(0.01),
+            ..Default::default()
+        };
+        let d = validate_render_video_options(&s, &opts);
+        let codes: HashSet<&str> = d.iter().map(|x| x.code.as_str()).collect();
+        assert!(codes.contains("VIDEO_ODD_DIMENSIONS"), "{d:?}");
+        assert!(codes.contains("INVALID_FRAME_RANGE"), "{d:?}");
+        assert!(codes.contains("EMPTY_OUTPUT_PATH"), "{d:?}");
+        assert!(codes.contains("INVALID_BITRATE"), "{d:?}");
+        assert!(codes.contains("INVALID_FPS"), "{d:?}");
+        assert!(codes.contains("INVALID_DEPTH_RANGE"), "{d:?}");
     }
 }
