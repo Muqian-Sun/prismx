@@ -5,6 +5,8 @@ import struct
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import prismx
@@ -376,6 +378,115 @@ class PrismxSdkTests(unittest.TestCase):
                 session=sess,
             )
             self.assertGreater(out_png.stat().st_size, 1000)
+
+    def test_m3_aovs_video_export_manifest_and_preview(self) -> None:
+        with prismx.PrismxSession() as sess, tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            # Negative check: odd dimensions rejected cleanly for YUV420 MP4
+            odd = prismx.Scene(width=161, height=90)
+            odd.add_box("b")
+            with self.assertRaises(prismx.PrismxError) as ctx_odd:
+                odd.render_video(tmp / "odd.mp4", format="mp4", end_frame=1, session=sess)
+            self.assertEqual(ctx_odd.exception.code, "VALIDATION_FAILED")
+            self.assertIn("VIDEO_ODD_DIMENSIONS", {d.code for d in ctx_odd.exception.diagnostics})
+
+            # Negative check: missing sidecar binary returns SIDECAR_UNAVAILABLE
+            even = prismx.Scene(width=128, height=72)
+            even.add_box("b")
+            with self.assertRaises(prismx.PrismxError) as ctx_sc:
+                even.render_video(
+                    tmp / "missing_sidecar.webm",
+                    format="sidecar_vp9_alpha",
+                    end_frame=1,
+                    ffmpeg_path="/nonexistent/prismx-missing-ffmpeg",
+                    session=sess,
+                )
+            self.assertEqual(ctx_sc.exception.code, "SIDECAR_UNAVAILABLE")
+
+            # Positive: ShadowCatcher + Transparent + 16-bit PNG + all 6 AOVs + framex_manifest.json
+            scene = prismx.Scene(scene_id="m3_py", width=128, height=72)
+            scene.set_environment_transparent()
+            scene.set_camera(position=[0.0, 2.0, 4.0], target=[0.0, 0.4, 0.0])
+            scene.set_timeline(fps=24.0, duration_s=0.25)
+            scene.add_directional_light(direction=[-0.8, -0.7, 0.3], intensity=4.0)
+            scene.add_plane("catcher", width=12.0, depth=12.0, is_static_support=True, is_shadow_catcher=True)
+            scene.add_box("hero", size=[0.8, 0.8, 0.8], position=[0.0, 0.4, 0.0])
+            scene.animate_object_rotation("hero", [(0.0, [0.0, 0.0, 0.0]), (0.25, [0.0, 60.0, 0.0])])
+
+            still_path = tmp / "hero16.png"
+            still_res = scene.render_still(
+                still_path,
+                engine="path_trace",
+                backend="cpu",
+                samples=2,
+                output_format="png16",
+                aovs=["beauty", "alpha", "shadow_catcher", "depth", "normal", "object_id"],
+                write_manifest=True,
+                session=sess,
+            )
+            self.assertEqual(still_res["format"], "png16")
+            self.assertGreater(still_path.stat().st_size, 500)
+            for key in ("beauty", "alpha", "shadow_catcher", "depth", "normal", "object_id"):
+                self.assertIn(key, still_res["aovs"])
+                self.assertTrue(Path(still_res["aovs"][key]).is_file())
+            mf_path = Path(still_res["manifest_path"] or "")
+            self.assertTrue(mf_path.is_file())
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            self.assertEqual(mf["alpha_mode"], "straight")
+            self.assertGreaterEqual(len(mf["object_id_legend"]), 2)
+
+            # Built-in Zero-GPL H.264 MP4 + EXR AOV sequence + WebM+Alpha
+            mp4_path = tmp / "out.mp4"
+            mp4_res = scene.render_video(
+                mp4_path,
+                format="mp4",
+                engine="raster",
+                backend="auto",
+                start_frame=0,
+                end_frame=3,
+                aovs=["depth", "shadow_catcher"],
+                aov_format="exr",
+                write_manifest=True,
+                session=sess,
+            )
+            self.assertEqual(mp4_res["frame_count"], 4)
+            self.assertIn(b"ftyp", mp4_path.read_bytes())
+            self.assertTrue(Path(mp4_res["manifest_path"] or "").is_file())
+
+            webma_path = tmp / "alpha.webm"
+            webma_res = scene.render_video(
+                webma_path,
+                format="webm_alpha",
+                engine="raster",
+                backend="cpu",
+                start_frame=0,
+                end_frame=3,
+                session=sess,
+            )
+            self.assertEqual(webma_res["frame_count"], 4)
+            self.assertEqual(webma_path.read_bytes()[:4], b"\x1a\x45\xdf\xa3")
+
+            # Live read-only preview server
+            with scene.preview(engine="raster", backend="cpu", session=sess) as pv:
+                with urllib.request.urlopen(pv.url + "/", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("prismx Viewport", r.read().decode("utf-8"))
+                with urllib.request.urlopen(pv.url + "/api/diagnostics?frame=0", timeout=5) as r:
+                    diag = json.loads(r.read().decode("utf-8"))
+                    self.assertIn("spatial", diag)
+                req = urllib.request.Request(
+                    pv.url + "/api/frame",
+                    data=json.dumps({"frame": 0, "engine": "raster", "aov": "depth"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertEqual(r.read()[:4], b"\x89PNG")
+                put_req = urllib.request.Request(pv.url + "/api/scene", data=b"{}", method="PUT")
+                with self.assertRaises(urllib.error.HTTPError) as http_err:
+                    urllib.request.urlopen(put_req, timeout=5)
+                self.assertEqual(http_err.exception.code, 405)
 
 
 if __name__ == "__main__":

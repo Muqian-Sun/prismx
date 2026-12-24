@@ -1,0 +1,126 @@
+name: Release Self-Contained SDK Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-sdk-packages:
+    name: Build Self-Contained SDKs (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-x86_64
+            py_plat: macosx_11_0_x86_64
+            os: macos-15-intel
+            ext: ""
+          - target: linux-x86_64
+            py_plat: manylinux_2_35_x86_64
+            os: ubuntu-24.04
+            ext: ""
+          - target: windows-x86_64
+            py_plat: win_amd64
+            os: windows-latest
+            ext: ".exe"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Audit zero-GPL permissive licenses
+        run: python scripts/audit_licenses.py
+
+      - name: Build & test native engine workspace
+        run: |
+          cargo test --workspace
+          cargo build --release -p prismx-runtime
+
+      - name: Stage standalone runtime binary into SDK packages
+        run: python scripts/bundle_runtime.py --binary target/release/prismx-runtime${{ matrix.ext }} --dest sdks/python/src/prismx/bin sdks/typescript/bin
+
+      - name: Setup Node.js & test/pack @prismx/sdk
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test & pack @prismx/sdk (Unix)
+        if: runner.os != 'Windows'
+        working-directory: sdks/typescript
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+          mkdir -p ../../release-artifacts
+          VER=$(node -p "require('./package.json').version")
+          PKG=$(npm pack --pack-destination ../../release-artifacts | tail -n 1)
+          mv "../../release-artifacts/$PKG" "../../release-artifacts/prismx-sdk-${VER}-${{ matrix.target }}.tgz"
+
+      - name: Test & pack @prismx/sdk (Windows)
+        if: runner.os == 'Windows'
+        working-directory: sdks/typescript
+        shell: pwsh
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+          New-Item -ItemType Directory -Force -Path ..\..\release-artifacts | Out-Null
+          $ver = (node -p "require('./package.json').version").Trim()
+          $pkg = (npm pack --pack-destination ..\..\release-artifacts | Select-Object -Last 1).Trim()
+          Move-Item -Force "..\..\release-artifacts\$pkg" "..\..\release-artifacts\prismx-sdk-$ver-${{ matrix.target }}.tgz"
+
+      - name: Test & build prismx Python wheel
+        working-directory: sdks/python
+        run: |
+          python -m pip install --upgrade pip build wheel
+          python -m pip install -e .
+          python -W error -m unittest discover -s tests -v
+          python -m build --wheel -C--build-option=--plat-name=${{ matrix.py_plat }} --outdir ../../release-artifacts
+
+      - name: Verify self-contained wheel and tarball in isolated environments
+        run: python scripts/verify_wheel.py release-artifacts --verify-tgz
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismx-${{ matrix.target }}
+          path: release-artifacts/*
+
+  publish-release:
+    needs: build-sdk-packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum *.whl *.tgz > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

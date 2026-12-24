@@ -7,7 +7,19 @@ from typing import Any, Literal, TypedDict
 RenderBackend = Literal["auto", "gpu", "cpu"]
 RenderEngine = Literal["raster", "path_trace"]
 ToneMapper = Literal["agx", "aces", "linear"]
-OutputFormat = Literal["png", "exr"]
+OutputFormat = Literal["png", "png16", "exr"]
+AovPass = Literal["beauty", "alpha", "shadow_catcher", "depth", "normal", "object_id"]
+VideoFormat = Literal[
+    "mp4",
+    "webm",
+    "webm_alpha",
+    "png_sequence",
+    "png16_sequence",
+    "exr_sequence",
+    "sidecar_vp9_alpha",
+    "sidecar_prores4444",
+    "sidecar_mp4",
+]
 UpAxis = Literal["y_up", "z_up"]
 AlignAxis = Literal["x", "y", "z"]
 AlignAnchor = Literal["min", "center", "max"]
@@ -198,6 +210,13 @@ class LightingReport(TypedDict):
     warnings: list[LightingWarning]
 
 
+class ObjectIdLegendEntry(TypedDict):
+    index: int
+    id: str
+    color_rgb8: list[int]
+    color_hex: str
+
+
 class RenderStillResult(TypedDict):
     output_path: str
     width: int
@@ -208,6 +227,34 @@ class RenderStillResult(TypedDict):
     gpu_device: str | None
     tone_mapper: ToneMapper
     elapsed_ms: float
+    aovs: dict[str, str]
+    manifest_path: str | None
+    object_id_legend: list[ObjectIdLegendEntry]
+
+
+class RenderVideoResult(TypedDict):
+    output_path: str
+    format: VideoFormat
+    width: int
+    height: int
+    fps: float
+    start_frame: int
+    end_frame: int
+    frame_count: int
+    duration_s: float
+    engine_used: RenderEngine
+    backend_used: str
+    gpu_device: str | None
+    aov_dir: str | None
+    aovs: dict[str, str]
+    manifest_path: str | None
+    elapsed_ms: float
+
+
+class PreviewInfo(TypedDict):
+    url: str
+    host: str
+    port: int
 
 
 class ValidateResult(TypedDict):
